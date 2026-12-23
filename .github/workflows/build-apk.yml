@@ -1,0 +1,70 @@
+name: Build and Release TV APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tv-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Build Debug TV APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename TV APK for release
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v1.0.0"
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "APK_FILE=KMBS-Video-Player-TV-${TAG}-debug.apk" >> "$GITHUB_ENV"
+
+      - name: Upload TV APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KMBS-Video-Player-TV-debug-apk
+          path: ${{ env.APK_FILE }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$APK_FILE" \
+              --title "KMBS Video Player TV $RELEASE_TAG" \
+              --notes "Dedicated **Android TV / Google TV / Fire TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
+
+          ### Install
+          Download \`$APK_FILE\` onto your TV and install (Android 7.0 / API 24+).
+
+          ### TV Fixes & Optimizations
+          - **Full TV Remote / D-Pad controls** with visible cyan focus rings (OK/Enter, Left/Right ±10s, Up/Down/Menu, Play/Pause, Next/Prev, Back hides controls first)
+          - **TV-safe 4K & Google Drive decoder pipeline** (\`HW\` non-DR default → \`HW-JNI\` → \`HW+\` → \`SW\`) with **automatic fallback** on render errors
+          - **Stuck-switch recovery:** 3.5s timeout-guarded \`stop()\` with automatic fresh \`MediaPlayer\` swap + 28s open watchdog
+          - **Google Drive API streaming:** \`supportsAllDrives=true\`, \`:http-reconnect\`, \`:ipv4-timeout=5000\`, 6s Wi-Fi cache
+          - **Leanback TV home screen banner & launcher**"
+          fi

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep obsidian-indigo gradient backdrop -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="320"
+                android:endY="180"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear">
+                <item android:color="#0A0F1F" android:offset="0" />
+                <item android:color="#1E1B4B" android:offset="0.55" />
+                <item android:color="#0C4A6E" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Glowing play ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M160,36 A40,40 0 1,1 159.99,36 Z"
+        android:strokeColor="#38BDF8"
+        android:strokeAlpha="0.6"
+        android:strokeWidth="3.5" />
+    <!-- Play triangle -->
+    <path android:pathData="M148,54 L182,76 L148,98 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="182"
+                android:endY="94"
+                android:startX="148"
+                android:startY="54"
+                android:type="linear">
+                <item android:color="#38BDF8" android:offset="0" />
+                <item android:color="#818CF8" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Minimal accent underline representing KMBS TV cinema bar -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M88,136 L232,136 L232,140 L88,140 Z" />
+    <path
+        android:fillColor="#818CF8"
+        android:pathData="M116,148 L204,148 L204,151 L116,151 Z" />
+</vector>

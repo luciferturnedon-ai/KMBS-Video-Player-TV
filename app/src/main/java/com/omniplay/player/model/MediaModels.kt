@@ -1,0 +1,170 @@
+package com.omniplay.player.model
+
+import android.net.Uri
+
+enum class MediaKind {
+    VIDEO,
+    AUDIO,
+    STREAM
+}
+
+enum class SortOption(val label: String) {
+    DATE_DESC("Newest"),
+    NAME_ASC("Name (A–Z)"),
+    DURATION_DESC("Longest"),
+    SIZE_DESC("Largest")
+}
+
+enum class RepeatMode(val label: String) {
+    OFF("Off"),
+    ALL("All"),
+    ONE("One")
+}
+
+data class MediaItem(
+    val id: String,
+    val uriString: String,
+    val title: String,
+    val kind: MediaKind,
+    val durationMs: Long = 0L,
+    val sizeBytes: Long = 0L,
+    val dateModifiedSec: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val mimeType: String? = null,
+    val folderName: String? = null,
+    val artist: String? = null,
+    val extension: String = "",
+    val vlcOptions: List<String> = emptyList(),
+    val sourceLabel: String? = null
+) {
+    val uri: Uri get() = Uri.parse(uriString)
+
+    val resolutionLabel: String?
+        get() = when {
+            height >= 2160 -> "4K"
+            height >= 1440 -> "2K"
+            height >= 1080 -> "1080p"
+            height >= 720 -> "720p"
+            height >= 480 -> "480p"
+            width > 0 && height > 0 -> "${width}×${height}"
+            else -> null
+        }
+
+    val formatBadge: String
+        get() = extension.uppercase().ifBlank {
+            sourceLabel ?: when (kind) {
+                MediaKind.STREAM -> "STREAM"
+                MediaKind.AUDIO -> "AUDIO"
+                MediaKind.VIDEO -> "VIDEO"
+            }
+        }
+}
+
+data class MediaFolder(
+    val name: String,
+    val items: List<MediaItem>
+) {
+    val totalSizeBytes: Long get() = items.sumOf { it.sizeBytes }
+    val totalDurationMs: Long get() = items.sumOf { it.durationMs }
+}
+
+data class CustomPlaylist(
+    val id: String,
+    val name: String,
+    val items: List<MediaItem> = emptyList()
+)
+
+data class NetworkServer(
+    val id: String,
+    val name: String,
+    val protocol: String, // "smb", "ftp", "sftp", "http", "https", "nfs"
+    val host: String,
+    val path: String = "",
+    val username: String = "",
+    val password: String = ""
+) {
+    fun toUriString(): String {
+        val cleanProto = protocol.lowercase().trimEnd(':', '/')
+        val cleanHost = host.trim().trim('/')
+        val cleanPath = path.trim().trimStart('/')
+        return if (cleanPath.isEmpty()) {
+            "$cleanProto://$cleanHost/"
+        } else {
+            "$cleanProto://$cleanHost/$cleanPath"
+        }
+    }
+
+    fun toVlcOptions(): List<String> {
+        val opts = mutableListOf<String>()
+        if (username.isNotBlank() && protocol.lowercase() == "smb") {
+            opts.add(":smb-user=$username")
+            if (password.isNotBlank()) opts.add(":smb-pwd=$password")
+        }
+        return opts
+    }
+}
+
+data class DriveItem(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long = 0L,
+    val isFolder: Boolean = mimeType == "application/vnd.google-apps.folder"
+)
+
+data class DriveSavedLink(
+    val id: String,
+    val title: String,
+    val fileId: String,
+    val streamUrl: String
+)
+
+data class EqualizerState(
+    val enabled: Boolean = false,
+    val presetIndex: Int = -1,
+    val preAmp: Float = 0f,
+    val bands: List<Float> = List(10) { 0f },
+    val volumeBoostPercent: Int = 100
+)
+
+data class HistoryEntry(
+    val uriString: String,
+    val title: String,
+    val kind: MediaKind,
+    val positionMs: Long,
+    val durationMs: Long,
+    val lastPlayedMs: Long,
+    val extension: String = ""
+) {
+    val progressFraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class TrackInfo(
+    val id: Int,
+    val name: String,
+    val isSelected: Boolean
+)
+
+enum class DecoderMode(val label: String) {
+    HW("HW"),          // TV-safe MediaCodec (no forced direct-rendering — best 4K TV compatibility)
+    HW_JNI("HW-JNI"),  // MediaCodec JNI fallback for Amlogic/MediaTek/Realtek TVs
+    HW_PLUS("HW+"),    // Zero-copy direct rendering (fastest when TV SoC supports it)
+    SW("SW")           // Multi-threaded FFmpeg software decoding
+}
+
+enum class AspectMode(val label: String) {
+    FIT("Fit"),
+    FILL("Crop"),
+    STRETCH("Stretch"),
+    ORIGINAL("100%"),
+    RATIO_16_9("16:9"),
+    RATIO_16_10("16:10"),
+    RATIO_4_3("4:3"),
+    RATIO_2_1("2:1"),
+    RATIO_21_9("21:9"),
+    RATIO_239_1("2.39:1"),
+    RATIO_5_4("5:4"),
+    CUSTOM("Custom")
+}
