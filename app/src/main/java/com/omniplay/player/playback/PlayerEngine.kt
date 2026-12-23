@@ -8,18 +8,42 @@ import android.content.res.AssetFileDescriptor
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.audiofx.Equalizer as AndroidEqualizer
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.media3.common.AudioAttributes as Media3AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import com.omniplay.player.data.EqualizerStore
 import com.omniplay.player.data.PlaybackHistoryStore
 import com.omniplay.player.model.AspectMode
 import com.omniplay.player.model.DecoderMode
 import com.omniplay.player.model.EqualizerState
 import com.omniplay.player.model.MediaItem
+import com.omniplay.player.model.MediaKind
 import com.omniplay.player.model.RepeatMode
 import com.omniplay.player.model.TrackInfo
 import com.omniplay.player.util.FormatUtils
@@ -38,6 +62,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.random.Random
 
 data class PlaybackUiState(
@@ -51,16 +76,16 @@ data class PlaybackUiState(
     val bufferingPercent: Int = 0,
     val statusNotice: String? = null,
     val errorMessage: String? = null,
-    val currentTimeMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
-    val decoderMode: DecoderMode = DecoderMode.HW,
+    val decoderMode: DecoderMode = DecoderMode.EXO,
     val aspectMode: AspectMode = AspectMode.FIT,
     val customAspectWidth: Float = 16f,
     val customAspectHeight: Float = 9f,
     val customScalePercent: Float = 100f,
     val audioOnlyMode: Boolean = false,
     val backgroundPlayEnabled: Boolean = true,
+    val videoCodecBadge: String? = null,
     val audioTracks: List<TrackInfo> = emptyList(),
     val subtitleTracks: List<TrackInfo> = emptyList(),
     val mediaInfoLines: List<String> = emptyList(),
@@ -71,21 +96,22 @@ data class PlaybackUiState(
     val sleepEndOfTrack: Boolean = false,
     val castDevices: List<String> = emptyList(),
     val activeCastName: String? = null
-)
+) {
+    val usesExoPlayer: Boolean get() = decoderMode == DecoderMode.EXO
+}
 
+@OptIn(UnstableApi::class)
 object PlayerEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val initLock = Any()
 
-    // Dedicated single-threaded executor for MediaPlayer orchestration.
+    // Dedicated executors keep native LibVLC work, hung-stream teardowns, Cast discovery, and disk IO off the UI thread.
     private val vlcExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KMBS-TV-VLC").apply { priority = Thread.NORM_PRIORITY + 1 }
     }
-    // Cached daemon pool for timeout-guarded stop() calls on hung Android TV Google Drive streams.
     private val teardownPool = Executors.newCachedThreadPool { r ->
         Thread(r, "KMBS-TV-Teardown").apply { isDaemon = true }
     }
-    // Separate executor for Cast/Renderer discovery so mDNS scans never block video switching.
     private val castExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KMBS-TV-Cast").apply { isDaemon = true }
     }
@@ -108,17 +134,27 @@ object PlayerEngine {
     @Volatile
     private var eqStore: EqualizerStore? = null
 
+    // ===== Primary Engine: AndroidX Media3 ExoPlayer (Zero-copy SurfaceView 4K HDR / 1080p) =====
+    private var exoPlayer: ExoPlayer? = null
+    private var exoTrackSelector: DefaultTrackSelector? = null
+    private var attachedExoView: PlayerView? = null
+    private var exoLoudnessEnhancer: LoudnessEnhancer? = null
+    private var exoEqualizer: AndroidEqualizer? = null
+    private var exoExternalSubs = mutableListOf<Media3Item.SubtitleConfiguration>()
+    private var exoHasRenderedFirstFrame = false
+    private var exoHasVideoTrack = false
+    private var exoFirstFrameWatchdog: Runnable? = null
+
+    // ===== Fallback Engine: LibVLC 3.7.0 (lazy-loaded only when needed!) =====
     @Volatile
     private var _libVlc: LibVLC? = null
     @Volatile
     private var _mediaPlayer: MediaPlayer? = null
-
     private var currentPfd: ParcelFileDescriptor? = null
     private var currentAfd: AssetFileDescriptor? = null
     private var currentMedia: Media? = null
-
     @Volatile
-    private var attachedLayout: VLCVideoLayout? = null
+    private var attachedVlcLayout: VLCVideoLayout? = null
     @Volatile
     private var cachedPresets: List<String> = emptyList()
     @Volatile
@@ -153,11 +189,43 @@ object PlayerEngine {
         }
     }
 
-    // Watchdog so a stalled Google Drive HTTP stream on Android TV surfaces options instead of hanging forever.
-    private var watchdogRunnable: Runnable? = null
+    // Periodic progress poll for ExoPlayer — updates ONLY decoupled positionMs flow (zero full-screen Compose recomposition!)
+    private val exoProgressPoller = object : Runnable {
+        override fun run() {
+            val exo = exoPlayer ?: return
+            if (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING) {
+                val pos = exo.currentPosition.coerceAtLeast(0L)
+                _positionMs.value = pos
+                val dur = exo.duration
+                if (dur > 0L && dur != C.TIME_UNSET && dur != _state.value.durationMs) {
+                    _state.update { it.copy(durationMs = dur) }
+                }
+                if (exo.playbackState == Player.STATE_BUFFERING) {
+                    val pct = exo.bufferedPercentage.coerceIn(0, 100)
+                    if (pct != _state.value.bufferingPercent) {
+                        _state.update { it.copy(bufferingPercent = pct) }
+                    }
+                }
+                val a = _state.value.loopAMs
+                val b = _state.value.loopBMs
+                if (a != null && b != null && pos >= b) {
+                    exo.seekTo(a)
+                }
+            }
+            if (exo.playWhenReady && exo.playbackState != Player.STATE_ENDED && exo.playbackState != Player.STATE_IDLE) {
+                mainHandler.postDelayed(this, 500L)
+            }
+        }
+    }
+
+    private var openWatchdogRunnable: Runnable? = null
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    // Decoupled high-frequency position flow so seeking/playing NEVER recomposes the whole TV PlayerScreen!
+    private val _positionMs = MutableStateFlow(0L)
+    val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -178,12 +246,23 @@ object PlayerEngine {
         }
     }
 
+    private val vlcOnlySchemes = setOf("smb", "ftp", "sftp", "nfs", "mms", "udp", "rtmp")
+    private val vlcOnlyExtensions = setOf("rmvb", "rm", "divx", "xvid", "wmv", "asf", "flv", "f4v", "vob", "ogv", "ape", "wma", "mka")
+
+    private fun shouldPreferVlc(item: MediaItem): Boolean {
+        val scheme = runCatching { Uri.parse(item.uriString).scheme?.lowercase() }.getOrNull() ?: ""
+        if (scheme in vlcOnlySchemes) return true
+        val ext = item.extension.lowercase().ifBlank { FormatUtils.extractExtension(item.title) }
+        return ext in vlcOnlyExtensions
+    }
+
     fun initAsync(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
         if (audioManager == null) {
             audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         }
+        // Only load lightweight preferences on startup — do NOT eagerly boot native libvlc.so on TV launch!
         ioExecutor.execute {
             if (historyStore == null) historyStore = PlaybackHistoryStore(ctx)
             if (eqStore == null) {
@@ -192,9 +271,6 @@ object PlayerEngine {
                 val savedEq = store.load()
                 _state.update { it.copy(equalizer = savedEq) }
             }
-        }
-        vlcExecutor.execute {
-            ensureInitializedInternal(ctx)
         }
     }
 
@@ -210,43 +286,36 @@ object PlayerEngine {
             eqStore = store
             _state.update { it.copy(equalizer = store.load()) }
         }
-        return ensureInitializedInternal(ctx)
+        return ensureVlcInitializedInternal(ctx)
     }
 
-    private fun createConfiguredMediaPlayer(libVlc: LibVLC): MediaPlayer {
+    private fun createConfiguredVlcPlayer(libVlc: LibVLC): MediaPlayer {
         val mp = MediaPlayer(libVlc)
         mp.setEventListener { event -> handleVlcEvent(event) }
-        applyEqualizerInternal(mp, _state.value.equalizer)
+        applyVlcEqualizerInternal(mp, _state.value.equalizer)
         return mp
     }
 
-    private fun ensureInitializedInternal(ctx: Context): LibVLC {
+    private fun ensureVlcInitializedInternal(ctx: Context): LibVLC {
         _libVlc?.let { existing ->
             if (_mediaPlayer != null) return existing
         }
         synchronized(initLock) {
             if (_libVlc == null) {
-                // TV-safe LibVLC options:
-                // - Do NOT force --mediacodec-dr globally (causes "failed to render" on many Amlogic/MediaTek/Realtek TVs)
-                // - Let MediaCodec negotiate non-DR surface buffers by default; user can opt into HW+ (DR) anytime
-                // - Auto multi-threaded FFmpeg fallback for 4K software decode
-                // - Remove strict --clock-jitter=0 / --clock-synchro=0 to prevent drops on TV SoCs
+                // Lean TV LibVLC options — no forced --drop-late-frames / --skip-frames / --audio-time-stretch overhead
                 val options = arrayListOf(
                     "--avcodec-threads=0",
-                    "--audio-time-stretch",
-                    "--network-caching=6000",
-                    "--file-caching=2000",
-                    "--live-caching=3500",
-                    "--drop-late-frames",
-                    "--skip-frames",
+                    "--network-caching=3000",
+                    "--file-caching=1500",
+                    "--live-caching=2500",
                     "--http-reconnect",
                     "--ipv4-timeout=5000",
-                    "--http-user-agent=KMBSVideoPlayerTV/1.0"
+                    "--http-user-agent=KMBSVideoPlayerTV/2.0"
                 )
                 _libVlc = LibVLC(ctx, options)
             }
             if (_mediaPlayer == null) {
-                _mediaPlayer = createConfiguredMediaPlayer(_libVlc!!)
+                _mediaPlayer = createConfiguredVlcPlayer(_libVlc!!)
                 if (cachedPresets.isEmpty()) {
                     val pCount = runCatching { MediaPlayer.Equalizer.getPresetCount() }.getOrDefault(0)
                     cachedPresets = (0 until pCount).map { i ->
@@ -262,30 +331,369 @@ object PlayerEngine {
         }
     }
 
-    fun getPresetNames(context: Context): List<String> {
-        if (cachedPresets.isNotEmpty()) return cachedPresets
-        initAsync(context)
-        return emptyList()
+    private fun ensureExoPlayerOnMain(ctx: Context): ExoPlayer {
+        exoPlayer?.let { return it }
+
+        val trackSelector = DefaultTrackSelector(ctx)
+        exoTrackSelector = trackSelector
+
+        val renderersFactory = DefaultRenderersFactory(ctx)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_500
+            )
+            .setTargetBufferBytes(48 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(10_000, false)
+            .build()
+
+        val exo = ExoPlayer.Builder(ctx, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(
+                Media3AudioAttributes.Builder()
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .setUsage(C.USAGE_MEDIA)
+                    .build(),
+                /* handleAudioFocus = */ false
+            )
+            .setHandleAudioBecomingNoisy(false)
+            .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            .build()
+
+        exo.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!_state.value.usesExoPlayer) return
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        val pct = exo.bufferedPercentage.coerceIn(0, 100)
+                        _state.update { it.copy(isBuffering = true, bufferingPercent = pct, errorMessage = null) }
+                        scheduleExoProgressPolling()
+                    }
+                    Player.STATE_READY -> {
+                        cancelOpenWatchdog()
+                        val dur = exo.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: _state.value.durationMs
+                        _state.update {
+                            it.copy(
+                                isBuffering = false,
+                                bufferingPercent = 100,
+                                isPlaying = exo.playWhenReady,
+                                statusNotice = null,
+                                errorMessage = null,
+                                durationMs = dur
+                            )
+                        }
+                        if (!hasAppliedInitialResume && pendingResumeMs > 2_000L && dur > 0L && pendingResumeMs < dur - 5_000L) {
+                            hasAppliedInitialResume = true
+                            exo.seekTo(pendingResumeMs)
+                            _positionMs.value = pendingResumeMs
+                        }
+                        applyExoAudioFx(exo.audioSessionId, _state.value.equalizer)
+                        scheduleExoProgressPolling()
+                        if (exoHasVideoTrack && !exoHasRenderedFirstFrame && !_state.value.audioOnlyMode) {
+                            startExoFirstFrameWatchdog(loadGeneration.get())
+                        }
+                    }
+                    Player.STATE_ENDED -> {
+                        cancelOpenWatchdog()
+                        cancelExoFirstFrameWatchdog()
+                        stopExoProgressPolling()
+                        val dur = _state.value.durationMs
+                        _state.update { it.copy(isPlaying = false, isBuffering = false) }
+                        if (dur > 0L) saveCurrentProgressAsync(dur)
+                        val s = _state.value
+                        if (s.queue.size > 1 || s.repeatMode != RepeatMode.OFF || s.sleepEndOfTrack) {
+                            playNext(appContext, fromEndOfTrack = true)
+                        }
+                    }
+                    Player.STATE_IDLE -> {
+                        cancelExoFirstFrameWatchdog()
+                        stopExoProgressPolling()
+                    }
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!_state.value.usesExoPlayer) return
+                _state.update { it.copy(isPlaying = isPlaying) }
+                if (isPlaying) {
+                    scheduleExoProgressPolling()
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                if (!_state.value.usesExoPlayer) return
+                exoHasRenderedFirstFrame = true
+                cancelExoFirstFrameWatchdog()
+                cancelOpenWatchdog()
+                _state.update { it.copy(isBuffering = false, statusNotice = null) }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!_state.value.usesExoPlayer) return
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    exoHasVideoTrack = true
+                    val resLabel = "${videoSize.width}×${videoSize.height}"
+                    val curBadge = _state.value.videoCodecBadge
+                    if (curBadge == null || !curBadge.contains(resLabel)) {
+                        refreshExoTracks(exo)
+                    }
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (!_state.value.usesExoPlayer) return
+                val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                exoHasVideoTrack = videoGroups.isNotEmpty()
+                refreshExoTracks(exo, tracks)
+
+                // Crucial TV guard: if a video track exists in the container (e.g. 4K 10-bit profile)
+                // but ALL video tracks are unsupported / exceed TV decoder caps, don't leave a blank screen!
+                if (videoGroups.isNotEmpty() && !_state.value.audioOnlyMode) {
+                    val hasAnySupportedVideo = videoGroups.any { group ->
+                        (0 until group.length).any { idx ->
+                            group.getTrackSupport(idx) == C.FORMAT_HANDLED ||
+                                group.getTrackSupport(idx) == C.FORMAT_EXCEEDS_CAPABILITIES // still let MediaCodec try unless blank watchdog triggers
+                        }
+                    }
+                    val allStrictlyUnsupported = videoGroups.all { group ->
+                        (0 until group.length).all { idx ->
+                            group.getTrackSupport(idx) == C.FORMAT_UNSUPPORTED_TYPE ||
+                                group.getTrackSupport(idx) == C.FORMAT_UNSUPPORTED_SUBTYPE
+                        }
+                    }
+                    if (!hasAnySupportedVideo || allStrictlyUnsupported) {
+                        cancelExoFirstFrameWatchdog()
+                        cancelOpenWatchdog()
+                        tryAutoDecoderFallback("Unsupported video codec on TV hardware — switching to VLC…")
+                    }
+                }
+            }
+
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (!_state.value.usesExoPlayer) return
+                applyExoAudioFx(audioSessionId, _state.value.equalizer)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!_state.value.usesExoPlayer) return
+                cancelOpenWatchdog()
+                cancelExoFirstFrameWatchdog()
+                stopExoProgressPolling()
+                val shortReason = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
+                if (tryAutoDecoderFallback("EXO fallback ($shortReason) — trying VLC…")) {
+                    return
+                }
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        statusNotice = null,
+                        errorMessage = "Playback failed (${error.localizedMessage ?: shortReason}). Try switching decoder or Next."
+                    )
+                }
+            }
+        })
+
+        exoPlayer = exo
+        attachedExoView?.let { view ->
+            view.player = exo
+            applyExoAspectInternal(view, _state.value)
+        }
+        return exo
     }
 
-    fun getBandFrequencies(): List<Float> {
-        if (cachedFrequencies.isNotEmpty()) return cachedFrequencies
-        return listOf(60f, 170f, 310f, 600f, 1000f, 3000f, 6000f, 12000f, 14000f, 16000f)
+    private fun releaseExoAudioFx() {
+        runCatching { exoLoudnessEnhancer?.release() }
+        exoLoudnessEnhancer = null
+        runCatching { exoEqualizer?.release() }
+        exoEqualizer = null
+    }
+
+    private fun applyExoAudioFx(audioSessionId: Int, eqState: EqualizerState) {
+        if (audioSessionId <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET) return
+        // Only attach DSP effects when actually needed — zero overhead at default 100% / EQ off!
+        if (eqState.volumeBoostPercent > 100) {
+            runCatching {
+                val enhancer = exoLoudnessEnhancer ?: LoudnessEnhancer(audioSessionId).also {
+                    exoLoudnessEnhancer = it
+                }
+                val boostRatio = ((eqState.volumeBoostPercent - 100) / 100f).coerceIn(0f, 1f)
+                // Up to +12 dB (1200 mB) clean loudness boost
+                enhancer.setTargetGain((boostRatio * 1200f).toInt())
+                enhancer.enabled = true
+            }
+        } else {
+            runCatching { exoLoudnessEnhancer?.enabled = false }
+        }
+
+        if (eqState.enabled) {
+            runCatching {
+                val eq = exoEqualizer ?: AndroidEqualizer(0, audioSessionId).also {
+                    exoEqualizer = it
+                }
+                val bandCount = eq.numberOfBands.toInt()
+                val range = eq.bandLevelRange
+                val minMb = range.getOrNull(0)?.toInt() ?: -1500
+                val maxMb = range.getOrNull(1)?.toInt() ?: 1500
+                for (i in 0 until bandCount) {
+                    val userIndex = ((i.toFloat() / bandCount.coerceAtLeast(1)) * eqState.bands.size).toInt()
+                        .coerceIn(0, (eqState.bands.size - 1).coerceAtLeast(0))
+                    val db = eqState.bands.getOrElse(userIndex) { 0f } + eqState.preAmp
+                    val mb = (db * 100f).toInt().coerceIn(minMb, maxMb)
+                    eq.setBandLevel(i.toShort(), mb.toShort())
+                }
+                eq.enabled = true
+            }
+        } else {
+            runCatching { exoEqualizer?.enabled = false }
+        }
+    }
+
+    private fun scheduleExoProgressPolling() {
+        mainHandler.removeCallbacks(exoProgressPoller)
+        mainHandler.post(exoProgressPoller)
+    }
+
+    private fun stopExoProgressPolling() {
+        mainHandler.removeCallbacks(exoProgressPoller)
+    }
+
+    private fun cancelExoFirstFrameWatchdog() {
+        exoFirstFrameWatchdog?.let { mainHandler.removeCallbacks(it) }
+        exoFirstFrameWatchdog = null
+    }
+
+    private fun startExoFirstFrameWatchdog(gen: Long) {
+        cancelExoFirstFrameWatchdog()
+        val r = Runnable {
+            if (loadGeneration.get() == gen &&
+                _state.value.usesExoPlayer &&
+                exoHasVideoTrack &&
+                !exoHasRenderedFirstFrame &&
+                !_state.value.audioOnlyMode &&
+                _state.value.errorMessage == null
+            ) {
+                tryAutoDecoderFallback("No video frame from TV codec — switching to VLC HW+…")
+            }
+        }
+        exoFirstFrameWatchdog = r
+        mainHandler.postDelayed(r, 5_500L)
+    }
+
+    private fun refreshExoTracks(exo: ExoPlayer, tracksOverride: Tracks? = null) {
+        val tracks = tracksOverride ?: exo.currentTracks
+        val audioList = mutableListOf<TrackInfo>()
+        val subList = mutableListOf<TrackInfo>()
+        val infoLines = mutableListOf<String>()
+
+        val curItem = _state.value.currentItem
+        if (curItem != null) {
+            infoLines.add("Format: ${curItem.formatBadge}")
+            if (curItem.sizeBytes > 0L) infoLines.add("Size: ${FormatUtils.formatSize(curItem.sizeBytes)}")
+        }
+        infoLines.add("Engine: Media3 ExoPlayer (Zero-Copy SurfaceView)")
+
+        var badge: String? = null
+
+        tracks.groups.forEachIndexed { gIdx, group ->
+            for (tIdx in 0 until group.length) {
+                val fmt = group.getTrackFormat(tIdx)
+                val selected = group.isTrackSelected(tIdx)
+                val encodedId = (gIdx shl 16) or tIdx
+                when (group.type) {
+                    C.TRACK_TYPE_VIDEO -> {
+                        val codec = fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: fmt.codecs ?: "VIDEO"
+                        val fps = if (fmt.frameRate > 0f) String.format(" %.2f fps", fmt.frameRate) else ""
+                        val supportLabel = when (group.getTrackSupport(tIdx)) {
+                            C.FORMAT_HANDLED -> "HW"
+                            C.FORMAT_EXCEEDS_CAPABILITIES -> "Exceeds Caps"
+                            else -> "Unsupported"
+                        }
+                        if (fmt.width > 0 && fmt.height > 0) {
+                            infoLines.add("Video: $codec • ${fmt.width}×${fmt.height}$fps ($supportLabel)")
+                            if (selected || badge == null) {
+                                val shortRes = when {
+                                    fmt.height >= 2160 -> "4K"
+                                    fmt.height >= 1440 -> "2K"
+                                    fmt.height >= 1080 -> "1080p"
+                                    fmt.height >= 720 -> "720p"
+                                    else -> "${fmt.width}×${fmt.height}"
+                                }
+                                badge = "$shortRes $codec"
+                            }
+                        }
+                    }
+                    C.TRACK_TYPE_AUDIO -> {
+                        val lang = fmt.language?.uppercase()?.takeIf { it.isNotBlank() } ?: ""
+                        val label = fmt.label?.takeIf { it.isNotBlank() }
+                            ?: buildString {
+                                if (lang.isNotEmpty()) append("$lang • ")
+                                append(fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: "Audio")
+                                if (fmt.channelCount > 0) append(" ${fmt.channelCount}ch")
+                            }
+                        audioList.add(TrackInfo(encodedId, label, selected))
+                        if (selected) {
+                            val ch = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
+                            val rate = if (fmt.sampleRate > 0) "${fmt.sampleRate / 1000} kHz" else ""
+                            infoLines.add("Audio: ${fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: "Audio"} $ch $rate $lang".replace(Regex("\\s+"), " ").trim())
+                        }
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        val lang = fmt.language?.uppercase()?.takeIf { it.isNotBlank() } ?: ""
+                        val label = fmt.label?.takeIf { it.isNotBlank() } ?: if (lang.isNotEmpty()) lang else "Subtitle ${subList.size + 1}"
+                        subList.add(TrackInfo(encodedId, label, selected))
+                    }
+                }
+            }
+        }
+
+        _state.update {
+            it.copy(
+                videoCodecBadge = badge ?: it.videoCodecBadge,
+                audioTracks = audioList,
+                subtitleTracks = subList,
+                mediaInfoLines = infoLines.distinct()
+            )
+        }
+    }
+
+    fun attachExoPlayerView(view: PlayerView) {
+        if (attachedExoView === view) return
+        attachedExoView = view
+        val exo = exoPlayer
+        if (exo != null) {
+            view.player = exo
+            applyExoAspectInternal(view, _state.value)
+        }
+    }
+
+    fun detachExoPlayerView(view: PlayerView? = null) {
+        if (view == null || attachedExoView === view) {
+            attachedExoView?.player = null
+            attachedExoView = null
+        }
     }
 
     fun attachVideoLayout(layout: VLCVideoLayout) {
-        if (attachedLayout === layout) return
-        attachedLayout = layout
+        if (attachedVlcLayout === layout) return
+        attachedVlcLayout = layout
         val mp = _mediaPlayer
         if (mp != null) {
             attachVideoLayoutOnMain(layout, mp)
-        } else {
+        } else if (!_state.value.usesExoPlayer) {
             val ctx = appContext ?: return
             vlcExecutor.execute {
-                ensureInitializedInternal(ctx)
+                ensureVlcInitializedInternal(ctx)
                 val readyMp = _mediaPlayer ?: return@execute
                 mainHandler.post {
-                    if (attachedLayout === layout) {
+                    if (attachedVlcLayout === layout) {
                         attachVideoLayoutOnMain(layout, readyMp)
                     }
                 }
@@ -302,10 +710,20 @@ object PlayerEngine {
     }
 
     fun detachVideoLayout(layout: VLCVideoLayout? = null) {
-        if (layout == null || attachedLayout === layout) {
-            attachedLayout = null
+        if (layout == null || attachedVlcLayout === layout) {
+            attachedVlcLayout = null
             runCatching { _mediaPlayer?.detachViews() }
         }
+    }
+
+    fun getPresetNames(context: Context): List<String> {
+        if (cachedPresets.isNotEmpty()) return cachedPresets
+        return listOf("Flat", "Bass Boost", "Cinema", "Dialogue", "Music")
+    }
+
+    fun getBandFrequencies(): List<Float> {
+        if (cachedFrequencies.isNotEmpty()) return cachedFrequencies
+        return listOf(60f, 170f, 310f, 600f, 1000f, 3000f, 6000f, 12000f, 14000f, 16000f)
     }
 
     fun playQueue(
@@ -333,7 +751,7 @@ object PlayerEngine {
                 shuffleEnabled = shuffle
             )
         }
-        loadAndPlayAsync(ctx, queue[idx], resetLoop = true, resetFallbackHistory = true)
+        loadAndPlay(ctx, queue[idx], resetLoop = true, resetFallbackHistory = true)
     }
 
     fun updateQueueMetadata(resolvedItems: List<MediaItem>) {
@@ -383,7 +801,7 @@ object PlayerEngine {
         if (index !in q.indices) return
         saveCurrentProgressAsync()
         _state.update { it.copy(currentIndex = index) }
-        loadAndPlayAsync(context.applicationContext, q[index], resetLoop = true, resetFallbackHistory = true)
+        loadAndPlay(context.applicationContext, q[index], resetLoop = true, resetFallbackHistory = true)
     }
 
     fun removeFromQueue(index: Int) {
@@ -455,11 +873,11 @@ object PlayerEngine {
         if (nextIdx < cur.queue.size) {
             saveCurrentProgressAsync()
             _state.update { it.copy(currentIndex = nextIdx) }
-            loadAndPlayAsync(ctx, cur.queue[nextIdx], resetLoop = true, resetFallbackHistory = true)
+            loadAndPlay(ctx, cur.queue[nextIdx], resetLoop = true, resetFallbackHistory = true)
         } else if (cur.repeatMode == RepeatMode.ALL && cur.queue.isNotEmpty()) {
             saveCurrentProgressAsync()
             _state.update { it.copy(currentIndex = 0) }
-            loadAndPlayAsync(ctx, cur.queue[0], resetLoop = true, resetFallbackHistory = true)
+            loadAndPlay(ctx, cur.queue[0], resetLoop = true, resetFallbackHistory = true)
         }
     }
 
@@ -467,14 +885,14 @@ object PlayerEngine {
         val ctx = context?.applicationContext ?: return
         val cur = _state.value
         if (cur.queue.isEmpty()) return
-        if (cur.currentTimeMs > 4_000L) {
+        if (_positionMs.value > 4_000L) {
             seekTo(0L)
             return
         }
         val prevIdx = if (cur.currentIndex - 1 >= 0) cur.currentIndex - 1 else cur.queue.lastIndex
         saveCurrentProgressAsync()
         _state.update { it.copy(currentIndex = prevIdx) }
-        loadAndPlayAsync(ctx, cur.queue[prevIdx], resetLoop = true, resetFallbackHistory = true)
+        loadAndPlay(ctx, cur.queue[prevIdx], resetLoop = true, resetFallbackHistory = true)
     }
 
     private fun isCloudDriveUri(uriString: String): Boolean {
@@ -484,40 +902,38 @@ object PlayerEngine {
             uriString.contains("googleapis.com/drive", ignoreCase = true)
     }
 
-    private fun cancelWatchdog() {
-        watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-        watchdogRunnable = null
+    private fun cancelOpenWatchdog() {
+        openWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        openWatchdogRunnable = null
     }
 
     private fun startOpenWatchdog(gen: Long) {
-        cancelWatchdog()
+        cancelOpenWatchdog()
         val r = Runnable {
             if (loadGeneration.get() == gen && !_state.value.isPlaying && _state.value.errorMessage == null) {
+                if (tryAutoDecoderFallback("Stream stalled — switching decoder engine…")) {
+                    return@Runnable
+                }
                 _state.update {
                     it.copy(
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "Timed out loading this Google Drive / 4K video on TV. Try switching decoder (HW / HW-JNI / SW), Retry, or Next."
+                        errorMessage = "Timed out loading this Google Drive / 4K video on TV. Check Drive access, try Retry, or skip to Next."
                     )
                 }
             }
         }
-        watchdogRunnable = r
+        openWatchdogRunnable = r
         mainHandler.postDelayed(r, 28_000L)
     }
 
-    private fun releaseMediaObjects(media: Media?, afd: AssetFileDescriptor?, pfd: ParcelFileDescriptor?) {
+    private fun releaseVlcMediaObjects(media: Media?, afd: AssetFileDescriptor?, pfd: ParcelFileDescriptor?) {
         runCatching { media?.release() }
         runCatching { afd?.close() }
         runCatching { pfd?.close() }
     }
 
-    /**
-     * Stops the current MediaPlayer with a 3.5-second timeout guard!
-     * Crucial for Android TV + Google Drive: if a stalled HTTP/TLS socket or 4K MediaCodec hangs
-     * inside mp.stop(), we swap to a fresh MediaPlayer cleanly instead of getting permanently stuck.
-     */
-    private fun stopOrRecoverPlayer(libVlc: LibVLC): MediaPlayer {
+    private fun stopOrRecoverVlcPlayer(libVlc: LibVLC): MediaPlayer {
         val oldMp = _mediaPlayer
         val oldMedia = currentMedia
         val oldAfd = currentAfd
@@ -527,37 +943,36 @@ object PlayerEngine {
         currentPfd = null
 
         if (oldMp == null) {
-            releaseMediaObjects(oldMedia, oldAfd, oldPfd)
-            val created = createConfiguredMediaPlayer(libVlc)
+            releaseVlcMediaObjects(oldMedia, oldAfd, oldPfd)
+            val created = createConfiguredVlcPlayer(libVlc)
             _mediaPlayer = created
-            reattachLayoutToPlayer(created)
+            reattachVlcLayout(created)
             return created
         }
 
         val stopFuture = teardownPool.submit {
             runCatching { oldMp.stop() }
-            releaseMediaObjects(oldMedia, oldAfd, oldPfd)
+            releaseVlcMediaObjects(oldMedia, oldAfd, oldPfd)
         }
 
         return try {
             stopFuture.get(3500L, TimeUnit.MILLISECONDS)
             oldMp
         } catch (_: Exception) {
-            // Previous Google Drive / 4K decode hung during stop()! Abandon it cleanly and swap to a fresh MediaPlayer.
             runCatching { oldMp.setEventListener(null) }
-            val freshMp = createConfiguredMediaPlayer(libVlc)
+            val freshMp = createConfiguredVlcPlayer(libVlc)
             _mediaPlayer = freshMp
-            reattachLayoutToPlayer(freshMp, detachOld = oldMp)
+            reattachVlcLayout(freshMp, detachOld = oldMp)
             _state.update { it.copy(statusNotice = "Recovered hung stream — loading next video…") }
             freshMp
         }
     }
 
-    private fun reattachLayoutToPlayer(newMp: MediaPlayer, detachOld: MediaPlayer? = null) {
-        val layout = attachedLayout ?: return
+    private fun reattachVlcLayout(newMp: MediaPlayer, detachOld: MediaPlayer? = null) {
+        val layout = attachedVlcLayout ?: return
         mainHandler.post {
             runCatching { detachOld?.detachViews() }
-            if (attachedLayout === layout && _mediaPlayer === newMp) {
+            if (attachedVlcLayout === layout && _mediaPlayer === newMp) {
                 runCatching {
                     if (!newMp.vlcVout.areViewsAttached()) {
                         newMp.attachViews(layout, null, true, false)
@@ -567,31 +982,79 @@ object PlayerEngine {
         }
     }
 
-    private fun loadAndPlayAsync(
+    private fun stopInactiveEngineFor(targetIsExo: Boolean) {
+        if (targetIsExo) {
+            // Stop LibVLC asynchronously if it was ever instantiated
+            if (_mediaPlayer != null) {
+                vlcExecutor.execute {
+                    val oldMp = _mediaPlayer
+                    val oldMedia = currentMedia
+                    val oldAfd = currentAfd
+                    val oldPfd = currentPfd
+                    currentMedia = null
+                    currentAfd = null
+                    currentPfd = null
+                    teardownPool.submit {
+                        runCatching { oldMp?.stop() }
+                        releaseVlcMediaObjects(oldMedia, oldAfd, oldPfd)
+                    }
+                }
+            }
+        } else {
+            // Stop ExoPlayer immediately on main thread so it releases its MediaCodec + SurfaceView plane!
+            cancelExoFirstFrameWatchdog()
+            stopExoProgressPolling()
+            exoPlayer?.let { exo ->
+                runCatching {
+                    exo.stop()
+                    exo.clearMediaItems()
+                }
+            }
+        }
+    }
+
+    private fun loadAndPlay(
         context: Context,
         item: MediaItem,
         resetLoop: Boolean = false,
         resumeOverrideMs: Long? = null,
         resetFallbackHistory: Boolean = false,
-        statusNotice: String? = null
+        statusNotice: String? = null,
+        forcedMode: DecoderMode? = null
     ) {
         val gen = loadGeneration.incrementAndGet()
 
         if (resetFallbackHistory || lastFallbackItemId != item.id) {
             lastFallbackItemId = item.id
             synchronized(triedFallbackModes) { triedFallbackModes.clear() }
+            exoExternalSubs.clear()
         }
-        synchronized(triedFallbackModes) { triedFallbackModes.add(_state.value.decoderMode) }
+
+        // Choose engine cleanly: exotic formats/protocols go directly to LibVLC; MP4/MKV/Drive/4K start on ExoPlayer!
+        val activeMode = when {
+            forcedMode != null -> forcedMode
+            resetFallbackHistory && _state.value.activeCastName != null -> DecoderMode.HW_PLUS
+            resetFallbackHistory && shouldPreferVlc(item) -> DecoderMode.HW_PLUS
+            resetFallbackHistory && _state.value.decoderMode == DecoderMode.EXO -> DecoderMode.EXO
+            else -> _state.value.decoderMode
+        }
+        synchronized(triedFallbackModes) { triedFallbackModes.add(activeMode) }
+
+        val initialPos = resumeOverrideMs ?: 0L
+        _positionMs.value = initialPos
+        exoHasRenderedFirstFrame = false
+        exoHasVideoTrack = item.kind != MediaKind.AUDIO && !_state.value.audioOnlyMode
 
         _state.update {
             it.copy(
                 currentItem = item,
+                decoderMode = activeMode,
                 isBuffering = true,
                 bufferingPercent = 0,
                 statusNotice = statusNotice,
                 errorMessage = null,
-                currentTimeMs = resumeOverrideMs ?: 0L,
                 durationMs = item.durationMs,
+                videoCodecBadge = null,
                 audioTracks = emptyList(),
                 subtitleTracks = emptyList(),
                 mediaInfoLines = emptyList(),
@@ -606,27 +1069,121 @@ object PlayerEngine {
             mainHandler.post { requestAudioFocusAndReceiver(context) }
         }
 
+        // Resolve resume position off the main thread, then dispatch to selected engine
+        ioExecutor.execute {
+            if (historyStore == null) historyStore = PlaybackHistoryStore(context)
+            val savedPos = resumeOverrideMs ?: (historyStore?.getPosition(item.uriString) ?: 0L)
+            pendingResumeMs = savedPos
+            hasAppliedInitialResume = false
+            if (loadGeneration.get() != gen) return@execute
+
+            if (activeMode == DecoderMode.EXO) {
+                mainHandler.post {
+                    if (loadGeneration.get() != gen) return@post
+                    stopInactiveEngineFor(targetIsExo = true)
+                    playWithExoOnMain(context, item, gen)
+                }
+            } else {
+                mainHandler.post { stopInactiveEngineFor(targetIsExo = false) }
+                playWithVlcAsync(context, item, activeMode, gen)
+            }
+        }
+    }
+
+    private fun extractHttpHeaders(item: MediaItem): Map<String, String> {
+        val headers = mutableMapOf<String, String>()
+        item.vlcOptions.forEach { opt ->
+            if (opt.startsWith(":http-header=")) {
+                val kv = opt.removePrefix(":http-header=")
+                val colonIdx = kv.indexOf(':')
+                if (colonIdx > 0) {
+                    val k = kv.substring(0, colonIdx).trim()
+                    val v = kv.substring(colonIdx + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) headers[k] = v
+                }
+            }
+        }
+        return headers
+    }
+
+    private fun playWithExoOnMain(context: Context, item: MediaItem, gen: Long) {
+        if (loadGeneration.get() != gen) return
+        val exo = ensureExoPlayerOnMain(context)
+
+        exoTrackSelector?.let { selector ->
+            selector.parameters = selector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, _state.value.audioOnlyMode)
+                .clearOverrides()
+                .build()
+        }
+
+        val httpHeaders = extractHttpHeaders(item)
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("KMBSVideoPlayerTV/2.0")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(25_000)
+            .apply {
+                if (httpHeaders.isNotEmpty()) setDefaultRequestProperties(httpHeaders)
+            }
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+
+        val uri = Uri.parse(item.uriString)
+        val builder = Media3Item.Builder().setUri(uri)
+        if (exoExternalSubs.isNotEmpty()) {
+            builder.setSubtitleConfigurations(exoExternalSubs)
+        }
+        val mimeHint = when (item.extension.lowercase()) {
+            "m3u8" -> MimeTypes.APPLICATION_M3U8
+            "mpd" -> MimeTypes.APPLICATION_MPD
+            "ism", "isml" -> MimeTypes.APPLICATION_SS
+            else -> null
+        }
+        if (mimeHint != null) builder.setMimeType(mimeHint)
+
+        val mediaSource = mediaSourceFactory.createMediaSource(builder.build())
+        attachedExoView?.let { view ->
+            if (view.player !== exo) view.player = exo
+            applyExoAspectInternal(view, _state.value)
+        }
+
+        val validResume = pendingResumeMs > 2_000L &&
+            (item.durationMs <= 0L || pendingResumeMs < item.durationMs - 5_000L)
+        exo.setMediaSource(mediaSource, /* startPositionMs = */ if (validResume) pendingResumeMs else C.TIME_UNSET)
+        if (validResume) {
+            hasAppliedInitialResume = true
+            _positionMs.value = pendingResumeMs
+        }
+        exo.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
+        exo.prepare()
+        exo.playWhenReady = true
+        scheduleExoProgressPolling()
+    }
+
+    private fun playWithVlcAsync(context: Context, item: MediaItem, mode: DecoderMode, gen: Long) {
         vlcExecutor.execute {
             if (loadGeneration.get() != gen) return@execute
 
-            val libVlc = ensureInitializedInternal(context)
-            if (historyStore == null) historyStore = PlaybackHistoryStore(context)
-            pendingResumeMs = resumeOverrideMs ?: (historyStore?.getPosition(item.uriString) ?: 0L)
-            hasAppliedInitialResume = false
-
-            // Timeout-guarded stop/recovery — guarantees switching videos NEVER freezes permanently on Android TV!
-            val mp = stopOrRecoverPlayer(libVlc)
-
+            val libVlc = ensureVlcInitializedInternal(context)
+            val mp = stopOrRecoverVlcPlayer(libVlc)
             if (loadGeneration.get() != gen) return@execute
+
+            // Ensure VLC surface layout is attached once user/fallback enters VLC mode
+            attachedVlcLayout?.let { layout ->
+                mainHandler.post {
+                    if (attachedVlcLayout === layout && _mediaPlayer === mp) {
+                        attachVideoLayoutOnMain(layout, mp)
+                    }
+                }
+            }
 
             val uri = Uri.parse(item.uriString)
             var openedPfd: ParcelFileDescriptor? = null
             var openedAfd: AssetFileDescriptor? = null
             val media: Media? = try {
                 when {
-                    FormatUtils.isNetworkScheme(item.uriString) || uri.scheme == "file" -> {
-                        Media(libVlc, uri)
-                    }
+                    FormatUtils.isNetworkScheme(item.uriString) || uri.scheme == "file" -> Media(libVlc, uri)
                     else -> {
                         val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
                         if (afd != null) {
@@ -643,7 +1200,7 @@ object PlayerEngine {
                 runCatching { openedAfd?.close() }
                 runCatching { openedPfd?.close() }
                 if (loadGeneration.get() == gen) {
-                    mainHandler.post { cancelWatchdog() }
+                    mainHandler.post { cancelOpenWatchdog() }
                     _state.update {
                         it.copy(
                             isBuffering = false,
@@ -657,7 +1214,7 @@ object PlayerEngine {
             }
 
             if (media == null || loadGeneration.get() != gen) {
-                releaseMediaObjects(media, openedAfd, openedPfd)
+                releaseVlcMediaObjects(media, openedAfd, openedPfd)
                 return@execute
             }
 
@@ -668,44 +1225,38 @@ object PlayerEngine {
             val snapshot = _state.value
             val isDriveOrNet = isCloudDriveUri(item.uriString) || FormatUtils.isNetworkScheme(item.uriString)
 
-            // TV-optimized decoder configurations (fixes "failed to render" & 4K TV issues!)
-            when (snapshot.decoderMode) {
+            if (isDriveOrNet) {
+                media.addOption(":network-caching=3500")
+                media.addOption(":file-caching=1500")
+                media.addOption(":live-caching=2500")
+                media.addOption(":http-reconnect")
+                media.addOption(":ipv4-timeout=5000")
+            } else {
+                media.addOption(":network-caching=2000")
+                media.addOption(":file-caching=1500")
+            }
+
+            // Clean per-mode VLC options — NO duplicate :codec= bug!
+            when (mode) {
+                DecoderMode.HW_PLUS, DecoderMode.EXO -> {
+                    media.setHWDecoderEnabled(true, true)
+                    media.addOption(":mediacodec-dr")
+                }
                 DecoderMode.HW -> {
-                    // Safe MediaCodec without forced direct rendering — widest 4K compatibility across Android TVs
                     media.setHWDecoderEnabled(true, false)
                     media.addOption(":no-mediacodec-dr")
                 }
                 DecoderMode.HW_JNI -> {
-                    // JNI MediaCodec fallback for Amlogic/MediaTek/Realtek TVs where NDK MediaCodec breaks
-                    media.setHWDecoderEnabled(true, false)
+                    // Add :codec= directly WITHOUT calling setHWDecoderEnabled first so mediacodec_ndk is NOT prepended!
                     media.addOption(":codec=mediacodec_jni,all")
                     media.addOption(":no-mediacodec-dr")
                 }
-                DecoderMode.HW_PLUS -> {
-                    // Zero-copy direct rendering (fastest when TV SoC supports DR buffers)
-                    media.setHWDecoderEnabled(true, true)
-                    media.addOption(":mediacodec-dr")
-                }
                 DecoderMode.SW -> {
-                    // Multi-threaded software decode with light loop filter skip for smoother 4K on lower-end TV CPUs
                     media.setHWDecoderEnabled(false, false)
                     media.addOption(":avcodec-threads=0")
                     media.addOption(":avcodec-skiploopfilter=1")
                 }
             }
-
-            if (isDriveOrNet) {
-                media.addOption(":network-caching=6000")
-                media.addOption(":file-caching=2500")
-                media.addOption(":live-caching=3500")
-                media.addOption(":http-reconnect")
-                media.addOption(":ipv4-timeout=5000")
-            } else {
-                media.addOption(":network-caching=3500")
-                media.addOption(":file-caching=2000")
-            }
-            media.addOption(":drop-late-frames")
-            media.addOption(":skip-frames")
 
             if (snapshot.audioOnlyMode) {
                 media.addOption(":no-video")
@@ -713,7 +1264,7 @@ object PlayerEngine {
             item.vlcOptions.forEach { media.addOption(it) }
 
             if (loadGeneration.get() != gen) {
-                releaseMediaObjects(currentMedia, currentAfd, currentPfd)
+                releaseVlcMediaObjects(currentMedia, currentAfd, currentPfd)
                 currentMedia = null
                 currentAfd = null
                 currentPfd = null
@@ -722,41 +1273,37 @@ object PlayerEngine {
 
             mp.media = media
             mp.rate = snapshot.playbackSpeed
-            applyAspectAndScaleInternal(mp, snapshot)
+            applyVlcAspectAndScaleInternal(mp, snapshot)
             mp.volume = snapshot.equalizer.volumeBoostPercent.coerceIn(0, 200)
             mp.play()
         }
     }
 
-    private fun tryAutoDecoderFallback(): Boolean {
+    private fun tryAutoDecoderFallback(notice: String? = null): Boolean {
         val ctx = appContext ?: return false
         val item = _state.value.currentItem ?: return false
-        val order = listOf(DecoderMode.HW, DecoderMode.HW_JNI, DecoderMode.SW)
+        val order = listOf(DecoderMode.EXO, DecoderMode.HW_PLUS, DecoderMode.HW, DecoderMode.HW_JNI, DecoderMode.SW)
         val nextMode = synchronized(triedFallbackModes) {
             order.firstOrNull { it !in triedFallbackModes }
         } ?: return false
 
-        _state.update {
-            it.copy(
-                decoderMode = nextMode,
-                statusNotice = "Retrying with ${nextMode.label} decoder for TV compatibility…"
-            )
-        }
-        loadAndPlayAsync(
+        val msg = notice ?: "Switching to ${nextMode.label} for TV compatibility…"
+        _state.update { it.copy(decoderMode = nextMode, statusNotice = msg) }
+        loadAndPlay(
             context = ctx,
             item = item,
             resetLoop = false,
-            resumeOverrideMs = _state.value.currentTimeMs,
+            resumeOverrideMs = _positionMs.value,
             resetFallbackHistory = false,
-            statusNotice = "Auto-switching to ${nextMode.label} decoder…"
+            statusNotice = msg,
+            forcedMode = nextMode
         )
         return true
     }
 
     fun reloadCurrent(context: Context = appContext!!) {
         val item = _state.value.currentItem ?: return
-        val pos = _state.value.currentTimeMs
-        loadAndPlayAsync(context.applicationContext, item, resetLoop = false, resumeOverrideMs = pos, resetFallbackHistory = false)
+        loadAndPlay(context.applicationContext, item, resetLoop = false, resumeOverrideMs = _positionMs.value, resetFallbackHistory = false)
     }
 
     fun cycleDecoderMode(context: Context) {
@@ -767,6 +1314,19 @@ object PlayerEngine {
 
     fun togglePlayPause() {
         val ctx = appContext
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post {
+                val exo = exoPlayer ?: return@post
+                if (exo.isPlaying || exo.playWhenReady) {
+                    saveCurrentProgressAsync()
+                    exo.pause()
+                } else {
+                    if (ctx != null && !hasAudioFocus.get()) requestAudioFocusAndReceiver(ctx)
+                    exo.play()
+                }
+            }
+            return
+        }
         vlcExecutor.execute {
             val mp = _mediaPlayer ?: return@execute
             if (mp.isPlaying) {
@@ -786,34 +1346,47 @@ object PlayerEngine {
         if (ctx != null && !hasAudioFocus.get()) {
             mainHandler.post { requestAudioFocusAndReceiver(ctx) }
         }
-        vlcExecutor.execute {
-            runCatching { _mediaPlayer?.play() }
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.play() }
+            return
         }
+        vlcExecutor.execute { runCatching { _mediaPlayer?.play() } }
     }
 
     fun pause() {
         saveCurrentProgressAsync()
-        vlcExecutor.execute {
-            runCatching { _mediaPlayer?.pause() }
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.pause() }
+            return
         }
+        vlcExecutor.execute { runCatching { _mediaPlayer?.pause() } }
     }
 
     fun stop() {
         loadGeneration.incrementAndGet()
-        mainHandler.post { cancelWatchdog() }
+        mainHandler.post {
+            cancelOpenWatchdog()
+            cancelExoFirstFrameWatchdog()
+            stopExoProgressPolling()
+            exoPlayer?.let { exo ->
+                runCatching { exo.stop(); exo.clearMediaItems() }
+            }
+        }
         saveCurrentProgressAsync()
         clearSleepTimer()
         hasAudioFocus.set(false)
         _state.update { it.copy(isPlaying = false, isBuffering = false, bufferingPercent = 0, statusNotice = null) }
-        vlcExecutor.execute {
-            val libVlc = _libVlc
-            if (libVlc != null) {
-                stopOrRecoverPlayer(libVlc)
-            } else {
-                releaseMediaObjects(currentMedia, currentAfd, currentPfd)
-                currentMedia = null
-                currentAfd = null
-                currentPfd = null
+        if (_mediaPlayer != null) {
+            vlcExecutor.execute {
+                val libVlc = _libVlc
+                if (libVlc != null) {
+                    stopOrRecoverVlcPlayer(libVlc)
+                } else {
+                    releaseVlcMediaObjects(currentMedia, currentAfd, currentPfd)
+                    currentMedia = null
+                    currentAfd = null
+                    currentPfd = null
+                }
             }
         }
         appContext?.let { PlaybackService.stopService(it) }
@@ -822,27 +1395,42 @@ object PlayerEngine {
     fun seekTo(positionMs: Long, updateNotification: Boolean = false) {
         val dur = _state.value.durationMs
         val target = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
-        _state.update { it.copy(currentTimeMs = target) }
-        vlcExecutor.execute {
-            runCatching { _mediaPlayer?.time = target }
+        _positionMs.value = target
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.seekTo(target) }
+            return
         }
+        vlcExecutor.execute { runCatching { _mediaPlayer?.time = target } }
     }
 
     fun seekRelative(deltaMs: Long) {
-        seekTo(_state.value.currentTimeMs + deltaMs)
+        seekTo(_positionMs.value + deltaMs)
     }
 
     fun setPlaybackSpeed(speed: Float) {
         _state.update { it.copy(playbackSpeed = speed) }
-        vlcExecutor.execute {
-            runCatching { _mediaPlayer?.rate = speed }
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.playbackParameters = PlaybackParameters(speed) }
+            return
         }
+        vlcExecutor.execute { runCatching { _mediaPlayer?.rate = speed } }
     }
 
     fun setDecoderMode(context: Context, mode: DecoderMode) {
         synchronized(triedFallbackModes) { triedFallbackModes.add(mode) }
+        val item = _state.value.currentItem
         _state.update { it.copy(decoderMode = mode) }
-        reloadCurrent(context)
+        if (item != null) {
+            loadAndPlay(
+                context = context.applicationContext,
+                item = item,
+                resetLoop = false,
+                resumeOverrideMs = _positionMs.value,
+                resetFallbackHistory = false,
+                statusNotice = "Switching to ${mode.label}…",
+                forcedMode = mode
+            )
+        }
     }
 
     fun setAudioOnlyMode(context: Context, enabled: Boolean) {
@@ -855,20 +1443,74 @@ object PlayerEngine {
     }
 
     fun setAudioTrack(id: Int) {
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post {
+                val exo = exoPlayer ?: return@post
+                val selector = exoTrackSelector ?: return@post
+                val gIdx = id ushr 16
+                val tIdx = id and 0xFFFF
+                val group = exo.currentTracks.groups.getOrNull(gIdx) ?: return@post
+                selector.parameters = selector.buildUponParameters()
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .addOverride(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                    .build()
+                refreshExoTracks(exo)
+            }
+            return
+        }
         vlcExecutor.execute {
             runCatching { _mediaPlayer?.setAudioTrack(id) }
-            refreshTracksInternal()
+            refreshVlcTracksInternal()
         }
     }
 
     fun setSubtitleTrack(id: Int) {
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post {
+                val exo = exoPlayer ?: return@post
+                val selector = exoTrackSelector ?: return@post
+                val builder = selector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                if (id == -1) {
+                    builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                } else {
+                    val gIdx = id ushr 16
+                    val tIdx = id and 0xFFFF
+                    val group = exo.currentTracks.groups.getOrNull(gIdx) ?: return@post
+                    builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .addOverride(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                }
+                selector.parameters = builder.build()
+                refreshExoTracks(exo)
+            }
+            return
+        }
         vlcExecutor.execute {
             runCatching { _mediaPlayer?.setSpuTrack(id) }
-            refreshTracksInternal()
+            refreshVlcTracksInternal()
         }
     }
 
     fun addExternalSubtitle(uri: Uri): Boolean {
+        if (_state.value.usesExoPlayer) {
+            val ctx = appContext ?: return false
+            val item = _state.value.currentItem ?: return false
+            val ext = FormatUtils.extractExtension(uri.lastPathSegment ?: "").lowercase()
+            val mime = when (ext) {
+                "srt" -> MimeTypes.APPLICATION_SUBRIP
+                "ass", "ssa" -> MimeTypes.TEXT_SSA
+                "vtt" -> MimeTypes.TEXT_VTT
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+            val subConfig = Media3Item.SubtitleConfiguration.Builder(uri)
+                .setMimeType(mime)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            exoExternalSubs.add(subConfig)
+            mainHandler.post {
+                loadAndPlay(ctx, item, resetLoop = false, resumeOverrideMs = _positionMs.value, resetFallbackHistory = false, forcedMode = DecoderMode.EXO)
+            }
+            return true
+        }
         val mp = _mediaPlayer ?: return false
         val ok = runCatching {
             mp.addSlave(IMedia.Slave.Type.Subtitle, uri, true)
@@ -894,13 +1536,30 @@ object PlayerEngine {
             )
         }
         val snapshot = _state.value
+        if (snapshot.usesExoPlayer) {
+            mainHandler.post { attachedExoView?.let { applyExoAspectInternal(it, snapshot) } }
+            return
+        }
         vlcExecutor.execute {
             val mp = _mediaPlayer ?: return@execute
-            applyAspectAndScaleInternal(mp, snapshot)
+            applyVlcAspectAndScaleInternal(mp, snapshot)
         }
     }
 
-    private fun applyAspectAndScaleInternal(mp: MediaPlayer, s: PlaybackUiState) {
+    private fun applyExoAspectInternal(view: PlayerView, s: PlaybackUiState) {
+        view.resizeMode = when (s.aspectMode) {
+            AspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            AspectMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        val scale = if (abs(s.customScalePercent - 100f) < 1f) 1f else (s.customScalePercent / 100f)
+        view.videoSurfaceView?.let { sv ->
+            sv.scaleX = scale
+            sv.scaleY = scale
+        }
+    }
+
+    private fun applyVlcAspectAndScaleInternal(mp: MediaPlayer, s: PlaybackUiState) {
         runCatching {
             when (s.aspectMode) {
                 AspectMode.FIT -> {
@@ -954,7 +1613,7 @@ object PlayerEngine {
                     mp.aspectRatio = "$w:$h"
                 }
             }
-            mp.scale = if (kotlin.math.abs(s.customScalePercent - 100f) < 1f) 0f else (s.customScalePercent / 100f)
+            mp.scale = if (abs(s.customScalePercent - 100f) < 1f) 0f else (s.customScalePercent / 100f)
         }
     }
 
@@ -967,13 +1626,18 @@ object PlayerEngine {
         if (persist) {
             ioExecutor.execute { eqStore?.save(clamped) }
         }
-        vlcExecutor.execute {
-            val mp = _mediaPlayer ?: return@execute
-            applyEqualizerInternal(mp, clamped)
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.let { applyExoAudioFx(it.audioSessionId, clamped) } }
+        }
+        if (_mediaPlayer != null) {
+            vlcExecutor.execute {
+                val mp = _mediaPlayer ?: return@execute
+                applyVlcEqualizerInternal(mp, clamped)
+            }
         }
     }
 
-    private fun applyEqualizerInternal(mp: MediaPlayer, eqState: EqualizerState) {
+    private fun applyVlcEqualizerInternal(mp: MediaPlayer, eqState: EqualizerState) {
         runCatching {
             mp.volume = eqState.volumeBoostPercent.coerceIn(0, 200)
             if (!eqState.enabled) {
@@ -996,39 +1660,38 @@ object PlayerEngine {
     }
 
     fun selectEqPreset(presetIndex: Int) {
+        if (presetIndex < 0) {
+            applyEqualizer(_state.value.equalizer.copy(enabled = false, presetIndex = -1, preAmp = 0f, bands = List(10) { 0f }))
+            return
+        }
+        // Built-in lightweight presets work on ExoPlayer WITHOUT needing to boot LibVLC!
+        val builtInPresets = listOf(
+            0f to List(10) { 0f },
+            2f to listOf(6f, 5f, 3f, 0f, -1f, 0f, 1f, 2f, 3f, 3f),
+            1f to listOf(4f, 3f, 1f, 0f, 1f, 2f, 3f, 3f, 2f, 2f),
+            2f to listOf(-2f, -2f, 0f, 3f, 5f, 5f, 3f, 1f, 0f, -1f),
+            1f to listOf(3f, 2f, 1f, 0f, 1f, 2f, 3f, 4f, 4f, 3f)
+        )
+        if (cachedPresets.isEmpty()) {
+            val (pre, bands) = builtInPresets.getOrElse(presetIndex) { builtInPresets[0] }
+            applyEqualizer(_state.value.equalizer.copy(enabled = true, presetIndex = presetIndex, preAmp = pre, bands = bands))
+            return
+        }
         vlcExecutor.execute {
             val count = runCatching { MediaPlayer.Equalizer.getBandCount() }.getOrDefault(10)
-            if (presetIndex < 0) {
-                applyEqualizer(
-                    _state.value.equalizer.copy(
-                        enabled = false,
-                        presetIndex = -1,
-                        preAmp = 0f,
-                        bands = List(count) { 0f }
-                    )
-                )
-                return@execute
-            }
             val preset = runCatching { MediaPlayer.Equalizer.createFromPreset(presetIndex) }.getOrNull() ?: return@execute
             val bands = List(count) { i -> preset.getAmp(i) }
-            applyEqualizer(
-                _state.value.equalizer.copy(
-                    enabled = true,
-                    presetIndex = presetIndex,
-                    preAmp = preset.preAmp,
-                    bands = bands
-                )
-            )
+            applyEqualizer(_state.value.equalizer.copy(enabled = true, presetIndex = presetIndex, preAmp = preset.preAmp, bands = bands))
         }
     }
 
     fun setLoopA() {
-        val t = _state.value.currentTimeMs
+        val t = _positionMs.value
         _state.update { it.copy(loopAMs = t, loopBMs = it.loopBMs?.takeIf { b -> b > t }) }
     }
 
     fun setLoopB() {
-        val t = _state.value.currentTimeMs
+        val t = _positionMs.value
         val a = _state.value.loopAMs ?: 0L
         if (t > a + 500L) {
             _state.update { it.copy(loopAMs = a, loopBMs = t) }
@@ -1066,7 +1729,7 @@ object PlayerEngine {
     fun startCastDiscovery(context: Context) {
         val ctx = context.applicationContext
         castExecutor.execute {
-            val libVlc = ensureInitializedInternal(ctx)
+            val libVlc = ensureVlcInitializedInternal(ctx)
             stopCastDiscoveryInternal()
             val descriptions = runCatching { RendererDiscoverer.list(libVlc) }.getOrNull() ?: return@execute
             for (desc in descriptions) {
@@ -1108,17 +1771,26 @@ object PlayerEngine {
     }
 
     fun connectCastDevice(deviceName: String?) {
+        val ctx = appContext ?: return
+        if (deviceName == null) {
+            vlcExecutor.execute { runCatching { _mediaPlayer?.setRenderer(null) } }
+            _state.update { it.copy(activeCastName = null) }
+            return
+        }
+        // Casting uses LibVLC RendererDiscoverer — switch cleanly to VLC if currently on ExoPlayer
+        val wasExo = _state.value.usesExoPlayer
         vlcExecutor.execute {
-            val mp = _mediaPlayer ?: return@execute
-            if (deviceName == null) {
-                runCatching { mp.setRenderer(null) }
-                _state.update { it.copy(activeCastName = null) }
-                return@execute
-            }
+            val libVlc = ensureVlcInitializedInternal(ctx)
+            val mp = _mediaPlayer ?: createConfiguredVlcPlayer(libVlc).also { _mediaPlayer = it }
             val item = synchronized(rendererItems) { rendererItems[deviceName] } ?: return@execute
             val res = runCatching { mp.setRenderer(item) }.getOrDefault(-1)
             if (res == 0) {
                 _state.update { it.copy(activeCastName = deviceName) }
+                if (wasExo) {
+                    _state.value.currentItem?.let { cur ->
+                        loadAndPlay(ctx, cur, resetLoop = false, resumeOverrideMs = _positionMs.value, forcedMode = DecoderMode.HW_PLUS)
+                    }
+                }
             }
         }
     }
@@ -1127,10 +1799,14 @@ object PlayerEngine {
         val now = System.currentTimeMillis()
         if (now - lastTrackRefreshMs.get() < 350L) return
         lastTrackRefreshMs.set(now)
-        vlcExecutor.execute { refreshTracksInternal() }
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.let { refreshExoTracks(it) } }
+            return
+        }
+        vlcExecutor.execute { refreshVlcTracksInternal() }
     }
 
-    private fun refreshTracksInternal() {
+    private fun refreshVlcTracksInternal() {
         val mp = _mediaPlayer ?: return
         val aTracks = runCatching { mp.audioTracks }.getOrNull()
         val activeAudio = runCatching { mp.audioTrack }.getOrDefault(-1)
@@ -1150,7 +1826,8 @@ object PlayerEngine {
             lines.add("Format: ${curItem.formatBadge}")
             if (curItem.sizeBytes > 0L) lines.add("Size: ${FormatUtils.formatSize(curItem.sizeBytes)}")
         }
-        lines.add("Decoder: ${_state.value.decoderMode.label} (TV Safe Pipeline)")
+        lines.add("Engine: LibVLC (${_state.value.decoderMode.label})")
+        var badge: String? = null
 
         val media = runCatching { mp.media }.getOrNull()
         if (media != null) {
@@ -1162,6 +1839,16 @@ object PlayerEngine {
                                 String.format("%.2f fps", track.frameRateNum.toFloat() / track.frameRateDen.toFloat())
                             } else ""
                             lines.add("Video: ${track.codec ?: "Unknown"} • ${track.width}×${track.height} $fps".trim())
+                            if (badge == null && track.height > 0) {
+                                val res = when {
+                                    track.height >= 2160 -> "4K"
+                                    track.height >= 1440 -> "2K"
+                                    track.height >= 1080 -> "1080p"
+                                    track.height >= 720 -> "720p"
+                                    else -> "${track.width}×${track.height}"
+                                }
+                                badge = "$res ${track.codec?.uppercase() ?: ""}".trim()
+                            }
                         }
                         is IMedia.AudioTrack -> {
                             val ch = if (track.channels > 0) "${track.channels}ch" else ""
@@ -1181,6 +1868,7 @@ object PlayerEngine {
         }
         _state.update {
             it.copy(
+                videoCodecBadge = badge ?: it.videoCodecBadge,
                 audioTracks = audioList,
                 subtitleTracks = subList,
                 mediaInfoLines = lines.distinct()
@@ -1195,7 +1883,7 @@ object PlayerEngine {
     private fun saveCurrentProgressAsync(posOverride: Long? = null) {
         val snapshot = _state.value
         val item = snapshot.currentItem ?: return
-        val pos = posOverride ?: snapshot.currentTimeMs
+        val pos = posOverride ?: _positionMs.value
         val dur = snapshot.durationMs
         if (pos <= 0L && dur <= 0L) return
         ioExecutor.execute {
@@ -1206,6 +1894,7 @@ object PlayerEngine {
     }
 
     private fun handleVlcEvent(event: MediaPlayer.Event) {
+        if (_state.value.usesExoPlayer) return
         val cur = _state.value
         when (event.type) {
             MediaPlayer.Event.Opening -> {
@@ -1213,13 +1902,11 @@ object PlayerEngine {
             }
             MediaPlayer.Event.Buffering -> {
                 val pct = event.buffering.toInt().coerceIn(0, 100)
-                if (pct > 5) {
-                    mainHandler.post { cancelWatchdog() }
-                }
+                if (pct > 5) mainHandler.post { cancelOpenWatchdog() }
                 _state.update { it.copy(isBuffering = pct < 100, bufferingPercent = pct) }
             }
             MediaPlayer.Event.Playing -> {
-                mainHandler.post { cancelWatchdog() }
+                mainHandler.post { cancelOpenWatchdog() }
                 _state.update {
                     it.copy(
                         isPlaying = true,
@@ -1239,9 +1926,10 @@ object PlayerEngine {
                     if (!hasAppliedInitialResume && pendingResumeMs > 2_000L && finalDur > 0L && pendingResumeMs < finalDur - 5_000L) {
                         hasAppliedInitialResume = true
                         runCatching { mp.time = pendingResumeMs }
+                        _positionMs.value = pendingResumeMs
                     }
                     runCatching { mp.volume = _state.value.equalizer.volumeBoostPercent.coerceIn(0, 200) }
-                    refreshTracksInternal()
+                    refreshVlcTracksInternal()
                 }
             }
             MediaPlayer.Event.Paused -> {
@@ -1251,7 +1939,7 @@ object PlayerEngine {
                 _state.update { it.copy(isPlaying = false, isBuffering = false, bufferingPercent = 0) }
             }
             MediaPlayer.Event.EndReached -> {
-                mainHandler.post { cancelWatchdog() }
+                mainHandler.post { cancelOpenWatchdog() }
                 _state.update { it.copy(isPlaying = false, isBuffering = false) }
                 if (cur.durationMs > 0L) saveCurrentProgressAsync(cur.durationMs)
                 mainHandler.post {
@@ -1263,7 +1951,7 @@ object PlayerEngine {
             }
             MediaPlayer.Event.TimeChanged -> {
                 val t = event.timeChanged.coerceAtLeast(0L)
-                _state.update { it.copy(currentTimeMs = t) }
+                _positionMs.value = t
                 val a = _state.value.loopAMs
                 val b = _state.value.loopBMs
                 if (a != null && b != null && t >= b) {
@@ -1279,17 +1967,14 @@ object PlayerEngine {
             MediaPlayer.Event.ESDeleted,
             MediaPlayer.Event.ESSelected -> refreshTracks()
             MediaPlayer.Event.EncounteredError -> {
-                mainHandler.post { cancelWatchdog() }
-                // Automatically fall back HW -> HW-JNI -> SW before showing any error popup on TV!
-                if (tryAutoDecoderFallback()) {
-                    return
-                }
+                mainHandler.post { cancelOpenWatchdog() }
+                if (tryAutoDecoderFallback()) return
                 _state.update {
                     it.copy(
                         isPlaying = false,
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "Could not render this video with HW, HW-JNI, or SW decoders. Check Drive access or skip to Next."
+                        errorMessage = "Could not play this video with EXO 4K or VLC decoders. Check Drive access or skip to Next."
                     )
                 }
             }

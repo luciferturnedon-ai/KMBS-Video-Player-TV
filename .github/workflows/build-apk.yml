@@ -35,7 +35,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
-            TAG="v1.0.0"
+            TAG="v2.0.0"
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -55,16 +55,16 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
           else
             gh release create "$RELEASE_TAG" "$APK_FILE" \
-              --title "KMBS Video Player TV $RELEASE_TAG" \
+              --title "KMBS Video Player TV $RELEASE_TAG (EXO 4K + VLC Dual Engine)" \
               --notes "Dedicated **Android TV / Google TV / Fire TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
 
           ### Install
-          Download \`$APK_FILE\` onto your TV and install (Android 7.0 / API 24+).
+          Download \`$APK_FILE\` onto your TV and install directly over v1.0.0-tv (Android 7.0 / API 24+).
 
-          ### TV Fixes & Optimizations
-          - **Full TV Remote / D-Pad controls** with visible cyan focus rings (OK/Enter, Left/Right ±10s, Up/Down/Menu, Play/Pause, Next/Prev, Back hides controls first)
-          - **TV-safe 4K & Google Drive decoder pipeline** (\`HW\` non-DR default → \`HW-JNI\` → \`HW+\` → \`SW\`) with **automatic fallback** on render errors
-          - **Stuck-switch recovery:** 3.5s timeout-guarded \`stop()\` with automatic fresh \`MediaPlayer\` swap + 28s open watchdog
-          - **Google Drive API streaming:** \`supportsAllDrives=true\`, \`:http-reconnect\`, \`:ipv4-timeout=5000\`, 6s Wi-Fi cache
-          - **Leanback TV home screen banner & launcher**"
+          ### What's Fixed in v2.0.0-tv
+          - **True 4K & 1080p Hardware Playback (Local + Google Drive):** Added **AndroidX Media3 (ExoPlayer 1.5.1)** with a single zero-copy \`SurfaceView\` as the default \`EXO 4K\` engine — fixes blank screens on downloaded and streamed 4K videos and eliminates LibVLC dual-surface HWC plane conflicts
+          - **Automatic Dual-Engine Fallback:** Seamless fallback \`EXO 4K\` → \`VLC HW+\` → \`VLC HW\` → \`VLC JNI\` → \`VLC SW\` (including a 5.5s first-frame blank-screen watchdog and automatic routing of exotic formats/SMB/Cast to LibVLC)
+          - **Fixed LibVLC Fallback Bugs:** Removed forced \`:no-mediacodec-dr\` from \`HW+\`, fixed duplicate \`:codec=\` override in \`HW-JNI\`, removed heavy global frame-drop/time-stretch flags, and lazy-loads \`libvlc.so\` only when needed (~60 MB less RAM at startup)
+          - **Much Smoother UI & TV Remote Navigation:** Decoupled playback position into a separate \`StateFlow<Long>\` (stops full-screen Compose recomposition during playback), removed duplicate D-Pad focus stops in \`tvFocusHighlight\`, and disabled multi-touch gesture detectors on non-touch Android TVs
+          - **Live Codec Readout:** Shows active engine, resolution, and codec (e.g., \`4K HEVC\`) in the player top bar"
           fi

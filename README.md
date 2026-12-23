@@ -1,43 +1,33 @@
 # KMBS Video Player TV
 
-A dedicated **Android TV / Google TV / Fire TV** edition of **KMBS Video Player**, powered by **Kotlin**, **Jetpack Compose**, **Material 3**, and **libVLC 3.7.0**.
+A dedicated **Android TV / Google TV / Fire TV** edition of **KMBS Video Player**, featuring a **dual-engine architecture**: **AndroidX Media3 (ExoPlayer 1.5.1)** for zero-copy 4K/1080p hardware playback + **LibVLC 3.7.0** as an automatic fallback for exotic formats, network shares, and casting.
 
 Designed to install alongside the mobile/tablet app (`com.kmbs.videoplayer.tv`).
 
 ## Download & Install
 1. Open the **Releases** section of this repository.
-2. Download `KMBS-Video-Player-TV-v1.0.0-debug.apk` onto your Android TV / Fire TV (Android 7.0 / API 24 or higher).
-3. Install using a file manager, *Downloader*, or `adb install KMBS-Video-Player-TV-v1.0.0-debug.apk`.
+2. Download `KMBS-Video-Player-TV-v2.0.0-debug.apk` onto your Android TV / Fire TV (Android 7.0 / API 24 or higher).
+3. Install directly over v1.0.0-tv using a file manager, *Downloader*, or `adb install -r KMBS-Video-Player-TV-v2.0.0-debug.apk`.
 
-## What's Fixed & Optimized for Android TV
+## What's Fixed & Optimized in v2.0.0-tv
+- **Dual-Engine 4K & 1080p Playback (Local Downloads + Google Drive Streams):**
+  - Default **`EXO 4K`** engine uses **Media3 ExoPlayer 1.5.1** with a single **zero-copy `SurfaceView`** (`app:surface_type="surface_view"`), talking directly to Android TV's native `MediaCodec` (`c2.*` / `OMX.*`) for smooth 4K HEVC/H.265, H.264, VP9, AV1, HDR, and 1080p playback — both downloaded files and Google Drive streams.
+  - Eliminates the LibVLC dual-surface HWC plane conflict that caused blank screens on 4K videos and choppiness on 1080p.
+  - **Automatic fallback chain:** `EXO 4K` → `VLC HW+` (zero-copy DR) → `VLC HW` → `VLC JNI` → `VLC SW`, with a 5.5s first-frame watchdog and automatic routing of exotic formats (`RMVB`, `WMV`, `DivX`, `FLV`, `SMB`, `FTP`, Casting) to LibVLC.
+  - **Fixed LibVLC fallback bugs:** removed forced `:no-mediacodec-dr` from `HW+`, fixed duplicate `:codec=` in `HW-JNI`, removed heavy global `--drop-late-frames` / `--skip-frames` / `--audio-time-stretch` options, and lazy-loads `libvlc.so` only when needed.
+- **Smooth TV UI & Remote Navigation:**
+  - Decoupled playback position into its own `StateFlow<Long>` so only the progress bar updates during playback (zero full-screen Compose recomposition lag).
+  - Removed duplicate D-Pad focus stops in `tvFocusHighlight` and added focus rings to library cards.
+  - Disabled multi-touch gesture detectors on non-touch Android TVs.
+  - Live engine + resolution/codec badge in the player top bar (e.g., `EXO 4K • 4K HEVC`).
 - **Full TV Remote / D-Pad Support:**
-  - Press **OK / Enter / Play-Pause** to show controls and toggle Play/Pause.
-  - Press **Left / Right / Rewind / Fast-Forward** to seek ±10s with HUD preview.
-  - Press **Up / Down / Menu** to bring up the controls overlay and auto-focus **Play/Pause**.
-  - Press **Next / Previous / PageUp / PageDown** to switch videos.
-  - Crisp cyan focus highlights across every player button, chip, and track row.
-  - Press **Back** once to hide controls, again to exit the player.
+  - **OK / Enter / Play-Pause:** reveal controls and toggle Play/Pause.
+  - **Left / Right / Rewind / Fast-Forward:** seek ±10s with HUD preview.
+  - **Up / Down / Menu:** reveal controls and auto-focus **Play/Pause**.
+  - **Next / Previous / PageUp / PageDown:** switch videos.
+  - **Back:** hides controls first, then exits player.
   - Native **hardware TV volume keys** pass straight through untouched.
-- **TV-Safe 4K & Google Drive Decoder Pipeline (`HW` → `HW-JNI` → `HW+` → `SW`):**
-  - Removes forced `--mediacodec-dr` from the default `HW` mode (eliminates *"failed to render"* errors on Amlogic, MediaTek, Realtek, TCL, Hisense, Xiaomi, Sony & Fire TV boxes).
-  - Adds **`HW-JNI`** fallback mode for TVs where NDK MediaCodec breaks on 4K HEVC/MKV.
-  - **Automatic decoder fallback:** Seamlessly retries `HW` → `HW-JNI` → `SW` before showing an error popup.
-  - **Multi-threaded `SW` fallback** with `:avcodec-skiploopfilter=1` for smoother decoding.
-- **Zero Stuck Video Switching from Google Drive:**
-  - **3.5-second timeout-guarded `mp.stop()`** with automatic **fresh `MediaPlayer` recovery** — if a stalled Google Drive HTTP/TLS socket or 4K hardware decoder hangs during teardown, the player cleanly discards it and loads the next video immediately.
-  - **28-second open watchdog** with Retry / Try SW / Next buttons.
-  - Google Drive API streams include `supportsAllDrives=true`, `:http-reconnect`, `:ipv4-timeout=5000`, and `6s` Wi-Fi buffering cache.
-- **Android TV Home Screen Integration:**
-  - `LEANBACK_LAUNCHER` intent filter + custom `320×180dp` TV banner.
-
-## All Included Features
-- All-format playback (MKV, MP4, AVI, MOV, WMV, FLV, WebM, TS, VOB, RMVB, FLAC, AC3, DTS, TrueHD, Opus, SRT/ASS/SSA/VTT, HTTP/HLS/DASH/RTSP/RTMP)
-- Google Drive integration (API Key / OAuth token folder browser with Play & Shuffle, saved share links, and multi-file picker)
-- Folder browsing, custom playlists, queue, Repeat (`Off`/`All`/`One`) & Shuffle everywhere
-- 10-band Audio Equalizer & 200% Volume Boost
-- MX Player-style custom aspect ratio & scale (`50%–300%`)
-- Background play with notification controls, A-B loop & Sleep Timer
-- Network shares (SMB/FTP/SFTP/HTTP/NFS), live DLNA/UPnP discovery & Casting
+- **Zero Stuck Video Switching:** 3.5s timeout-guarded VLC `stop()` with fresh `MediaPlayer` recovery + 28s open watchdog.
 
 ## Build From Source
 ```bash

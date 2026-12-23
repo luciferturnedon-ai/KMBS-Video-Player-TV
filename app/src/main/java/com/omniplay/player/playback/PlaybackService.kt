@@ -76,7 +76,7 @@ class PlaybackService : Service() {
                     lastNotificationUpdateMs = now
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     runCatching {
-                        nm.notify(NOTIFICATION_ID, buildNotification(snap, PlayerEngine.state.value.currentTimeMs))
+                        nm.notify(NOTIFICATION_ID, buildNotification(snap, PlayerEngine.positionMs.value))
                     }
                 }
         }
@@ -106,7 +106,7 @@ class PlaybackService : Service() {
             activeCastName = s.activeCastName,
             playbackSpeed = s.playbackSpeed
         )
-        val notification = buildNotification(snap, s.currentTimeMs)
+        val notification = buildNotification(snap, PlayerEngine.positionMs.value)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {

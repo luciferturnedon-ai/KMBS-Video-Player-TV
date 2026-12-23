@@ -110,6 +110,7 @@ import com.omniplay.player.ui.theme.SurfaceDark
 import com.omniplay.player.ui.theme.SurfaceElevated
 import com.omniplay.player.ui.theme.TextPrimary
 import com.omniplay.player.ui.theme.TextSecondary
+import com.omniplay.player.ui.theme.tvFocusHighlight
 import com.omniplay.player.util.FormatUtils
 
 private enum class MainTab(val label: String) {
@@ -260,7 +261,7 @@ fun LibraryScreen(
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text("KMBS Video Player TV", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.0 TV • All-Format 4K • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                Text("v2.0 TV • EXO 4K + VLC • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     },
@@ -315,16 +316,7 @@ fun LibraryScreen(
                             .clickable(onClick = onResumeCurrentPlayer)
                     ) {
                         Column {
-                            LinearProgressIndicator(
-                                progress = {
-                                    if (playbackState.durationMs > 0L) {
-                                        (playbackState.currentTimeMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
-                                    } else 0f
-                                },
-                                color = ElectricCyan,
-                                trackColor = OutlineSubtle,
-                                modifier = Modifier.fillMaxWidth().height(2.dp)
-                            )
+                            MiniProgressBar(durationMs = playbackState.durationMs)
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -850,6 +842,7 @@ private fun QuickActionCard(
         color = SurfaceDark,
         shape = RoundedCornerShape(14.dp),
         modifier = modifier
+            .tvFocusHighlight(RoundedCornerShape(14.dp), accent)
             .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
@@ -901,6 +894,7 @@ private fun VideoListCard(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusHighlight(RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
     ) {
@@ -976,6 +970,7 @@ private fun ContinueCard(entry: HistoryEntry, onClick: () -> Unit) {
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .width(172.dp)
+            .tvFocusHighlight(RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
     ) {
@@ -1016,6 +1011,7 @@ private fun AudioListCard(
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusHighlight(RoundedCornerShape(12.dp))
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
@@ -1054,6 +1050,21 @@ private fun AudioListCard(
 }
 
 @Composable
+private fun MiniProgressBar(durationMs: Long) {
+    val posMs by PlayerEngine.positionMs.collectAsState()
+    LinearProgressIndicator(
+        progress = {
+            if (durationMs > 0L) {
+                (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+        },
+        color = ElectricCyan,
+        trackColor = OutlineSubtle,
+        modifier = Modifier.fillMaxWidth().height(2.dp)
+    )
+}
+
+@Composable
 private fun FormatPill(text: String, color: Color) {
     Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(5.dp)) {
         Text(
@@ -1075,7 +1086,7 @@ private fun SupportedFormatsFooter() {
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 16.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Text("Powered by LibVLC Engine • Background Play • Cast • Drive", color = ElectricCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("Dual Engine: Media3 ExoPlayer 4K + LibVLC Fallback", color = ElectricCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             Text("Video: MKV, MP4, AVI, MOV, WMV, FLV, WebM, TS, M2TS, VOB, RMVB, DivX, 3GP, OGV, HEVC/H.265, H.264, AV1, VP9", color = TextSecondary, fontSize = 11.sp)
             Spacer(Modifier.height(2.dp))

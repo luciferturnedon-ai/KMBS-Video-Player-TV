@@ -3,12 +3,16 @@ package com.omniplay.player.ui.player
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.media3.ui.PlayerView
+import com.omniplay.player.R
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -170,6 +174,9 @@ fun PlayerScreen(
     val activity = context as? Activity
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val hasTouchscreen = remember {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    }
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxSysVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
@@ -452,32 +459,54 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // LibVLC video layout with pinch-to-zoom & pan transform
-        AndroidView(
-            factory = { ctx ->
-                VLCVideoLayout(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
+        // Dual-engine video surface:
+        // - EXO 4K (default): Native Media3 PlayerView with single zero-copy SurfaceView (fixes 4K blank screen & lag on TVs!)
+        // - VLC fallback: LibVLC VLCVideoLayout for exotic formats / Cast / software decode
+        val surfaceModifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (pinchZoom > 1.01f) {
+                    Modifier.graphicsLayer(
+                        scaleX = pinchZoom,
+                        scaleY = pinchZoom,
+                        translationX = panX,
+                        translationY = panY
                     )
-                    keepScreenOn = true
-                }
-            },
-            update = { layout -> PlayerEngine.attachVideoLayout(layout) },
-            onRelease = { layout -> PlayerEngine.detachVideoLayout(layout) },
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (pinchZoom > 1.01f) {
-                        Modifier.graphicsLayer(
-                            scaleX = pinchZoom,
-                            scaleY = pinchZoom,
-                            translationX = panX,
-                            translationY = panY
+                } else Modifier
+            )
+
+        if (state.usesExoPlayer) {
+            AndroidView(
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.exo_player_surface, null, false) as PlayerView).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                    } else Modifier
-                )
-        )
+                        keepScreenOn = true
+                        PlayerEngine.attachExoPlayerView(this)
+                    }
+                },
+                update = { view -> PlayerEngine.attachExoPlayerView(view) },
+                onRelease = { view -> PlayerEngine.detachExoPlayerView(view) },
+                modifier = surfaceModifier
+            )
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    VLCVideoLayout(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        keepScreenOn = true
+                    }
+                },
+                update = { layout -> PlayerEngine.attachVideoLayout(layout) },
+                onRelease = { layout -> PlayerEngine.detachVideoLayout(layout) },
+                modifier = surfaceModifier
+            )
+        }
 
         // Audio-only visualizer backdrop
         if (state.audioOnlyMode || state.activeCastName != null) {
@@ -489,8 +518,8 @@ fun PlayerScreen(
             )
         }
 
-        // Gesture capture: Tap, Double-Tap, Pinch-to-Zoom, Pan, Brightness, Volume Boost (up to 200%), Horizontal Seek
-        if (!isInPipMode) {
+        // Gesture capture: only mount multi-touch pinch/swipe detectors on touchscreen devices (saves TV CPU & memory)
+        if (!isInPipMode && hasTouchscreen) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -521,7 +550,6 @@ fun PlayerScreen(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
 
-                            // Multi-touch pinch-to-zoom
                             if (abs(zoom - 1f) > 0.015f) {
                                 activeDrag = HudMode.ZOOM
                                 val nextZoom = (pinchZoom * zoom).coerceIn(1f, 5f)
@@ -543,7 +571,6 @@ fun PlayerScreen(
                                 return@detectTransformGestures
                             }
 
-                            // Pan when already zoomed in
                             if (pinchZoom > 1.05f && (abs(pan.x) > 1f || abs(pan.y) > 1f)) {
                                 val maxX = (w * (pinchZoom - 1f)) / 2f
                                 val maxY = (h * (pinchZoom - 1f)) / 2f
@@ -552,7 +579,6 @@ fun PlayerScreen(
                                 return@detectTransformGestures
                             }
 
-                            // Ignore tiny movement
                             if (abs(pan.x) < 2f && abs(pan.y) < 2f) {
                                 if (activeDrag == HudMode.SEEK && state.durationMs > 0L) {
                                     PlayerEngine.seekTo(targetTimeMs)
@@ -565,7 +591,7 @@ fun PlayerScreen(
                             if (activeDrag == HudMode.NONE) {
                                 dragStartX = centroid.x
                                 totalPanX = 0f
-                                startTimeMs = state.currentTimeMs
+                                startTimeMs = PlayerEngine.positionMs.value
                                 targetTimeMs = startTimeMs
                                 smoothBoost = state.equalizer.volumeBoostPercent.toFloat()
                                 activeDrag = if (abs(pan.x) > abs(pan.y) * 1.4f && state.durationMs > 0L) {
@@ -740,15 +766,26 @@ fun PlayerScreen(
                     Text(state.errorMessage ?: "", color = TextPrimary, fontSize = 14.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (state.decoderMode != DecoderMode.SW) {
+                        if (state.decoderMode != DecoderMode.EXO) {
                             Surface(
                                 color = ElectricCyan,
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(10.dp), Color.White)
+                                    .clickable { PlayerEngine.setDecoderMode(context, DecoderMode.EXO) }
+                            ) {
+                                Text("Try EXO 4K", color = Color(0xFF04131E), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                            }
+                        }
+                        if (state.decoderMode != DecoderMode.SW) {
+                            Surface(
+                                color = SurfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .tvFocusHighlight(RoundedCornerShape(10.dp))
                                     .clickable { PlayerEngine.setDecoderMode(context, DecoderMode.SW) }
                             ) {
-                                Text("Try SW", color = Color(0xFF04131E), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                                Text("Try VLC SW", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
                             }
                         }
                         Surface(
@@ -841,6 +878,7 @@ fun PlayerScreen(
                         Text(
                             buildString {
                                 append("${mediaItem.formatBadge} • ${state.decoderMode.label}")
+                                state.videoCodecBadge?.let { append(" • $it") }
                                 if (state.queue.size > 1) append(" • ${state.currentIndex + 1}/${state.queue.size}")
                                 if (state.equalizer.volumeBoostPercent > 100) append(" • ${state.equalizer.volumeBoostPercent}%")
                             },
@@ -849,7 +887,7 @@ fun PlayerScreen(
                             fontWeight = FontWeight.Medium
                         )
                     }
-                    // Decoder pill (HW -> HW-JNI -> HW+ -> SW)
+                    // Engine/Decoder pill (EXO 4K -> VLC HW+ -> VLC HW -> VLC JNI -> VLC SW)
                     Surface(
                         color = SurfaceElevated.copy(alpha = 0.85f),
                         shape = RoundedCornerShape(8.dp),
@@ -858,7 +896,7 @@ fun PlayerScreen(
                             .tvFocusHighlight(RoundedCornerShape(8.dp))
                             .clickable {
                                 PlayerEngine.cycleDecoderMode(context)
-                                Toast.makeText(context, "Decoder: ${PlayerEngine.state.value.decoderMode.label}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Engine: ${PlayerEngine.state.value.decoderMode.label}", Toast.LENGTH_SHORT).show()
                             }
                     ) {
                         Text(state.decoderMode.label, color = ElectricCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
@@ -969,26 +1007,16 @@ fun PlayerScreen(
                 Column(
                     modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val displayPos = if (isSeekingSlider) sliderPositionMs.toLong() else state.currentTimeMs
-                        Text(FormatUtils.formatDuration(displayPos), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Slider(
-                            value = if (state.durationMs > 0L) displayPos.toFloat().coerceIn(0f, state.durationMs.toFloat()) else 0f,
-                            onValueChange = { v -> isSeekingSlider = true; sliderPositionMs = v },
-                            onValueChangeFinished = {
-                                if (state.durationMs > 0L) PlayerEngine.seekTo(sliderPositionMs.toLong())
-                                isSeekingSlider = false
-                            },
-                            valueRange = 0f..(state.durationMs.coerceAtLeast(1L).toFloat()),
-                            colors = SliderDefaults.colors(
-                                thumbColor = ElectricCyan,
-                                activeTrackColor = ElectricCyan,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                            ),
-                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                        )
-                        Text(if (state.durationMs > 0L) FormatUtils.formatDuration(state.durationMs) else "LIVE", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
+                    PlayerSeekBarRow(
+                        durationMs = state.durationMs,
+                        isSeeking = isSeekingSlider,
+                        sliderPositionMs = sliderPositionMs,
+                        onSeekChange = { v -> isSeekingSlider = true; sliderPositionMs = v },
+                        onSeekFinish = {
+                            if (state.durationMs > 0L) PlayerEngine.seekTo(sliderPositionMs.toLong())
+                            isSeekingSlider = false
+                        }
+                    )
 
                     // Horizontally scrollable rich controls row
                     Row(
@@ -1166,6 +1194,34 @@ fun PlayerScreen(
             },
             confirmButton = { TextButton(onClick = { showInfoDialog = false }) { Text("Close", color = ElectricCyan) } }
         )
+    }
+}
+
+@Composable
+private fun PlayerSeekBarRow(
+    durationMs: Long,
+    isSeeking: Boolean,
+    sliderPositionMs: Float,
+    onSeekChange: (Float) -> Unit,
+    onSeekFinish: () -> Unit
+) {
+    val currentTimeMs by PlayerEngine.positionMs.collectAsState()
+    val displayPos = if (isSeeking) sliderPositionMs.toLong() else currentTimeMs
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(FormatUtils.formatDuration(displayPos), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Slider(
+            value = if (durationMs > 0L) displayPos.toFloat().coerceIn(0f, durationMs.toFloat()) else 0f,
+            onValueChange = onSeekChange,
+            onValueChangeFinished = onSeekFinish,
+            valueRange = 0f..(durationMs.coerceAtLeast(1L).toFloat()),
+            colors = SliderDefaults.colors(
+                thumbColor = ElectricCyan,
+                activeTrackColor = ElectricCyan,
+                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+            ),
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+        )
+        Text(if (durationMs > 0L) FormatUtils.formatDuration(durationMs) else "LIVE", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 

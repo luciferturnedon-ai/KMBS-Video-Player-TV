@@ -148,10 +148,11 @@ data class TrackInfo(
 )
 
 enum class DecoderMode(val label: String) {
-    HW("HW"),          // TV-safe MediaCodec (no forced direct-rendering — best 4K TV compatibility)
-    HW_JNI("HW-JNI"),  // MediaCodec JNI fallback for Amlogic/MediaTek/Realtek TVs
-    HW_PLUS("HW+"),    // Zero-copy direct rendering (fastest when TV SoC supports it)
-    SW("SW")           // Multi-threaded FFmpeg software decoding
+    EXO("EXO 4K"),      // Native Android TV Media3 ExoPlayer zero-copy SurfaceView (best 4K & 1080p)
+    HW_PLUS("VLC HW+"), // LibVLC MediaCodec zero-copy direct rendering
+    HW("VLC HW"),       // LibVLC MediaCodec compatibility mode (non-DR)
+    HW_JNI("VLC JNI"),  // LibVLC MediaCodec JNI fallback for older TV SoCs
+    SW("VLC SW")        // LibVLC multi-threaded FFmpeg software decoding
 }
 
 enum class AspectMode(val label: String) {
