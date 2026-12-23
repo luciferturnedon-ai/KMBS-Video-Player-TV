@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.AlertDialog
@@ -79,6 +81,8 @@ import com.omniplay.player.ui.theme.SurfaceElevated
 import com.omniplay.player.ui.theme.TextPrimary
 import com.omniplay.player.ui.theme.TextSecondary
 import com.omniplay.player.util.FormatUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -99,7 +103,10 @@ fun DriveTab(
     val folderStack = remember { mutableStateListOf<Pair<String, String>>() }
     var driveItems by remember { mutableStateOf<List<DriveItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+    var isLoadingMore by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
 
     var showConfigDialog by remember { mutableStateOf(false) }
     var showAddLinkDialog by remember { mutableStateOf(false) }
@@ -109,16 +116,40 @@ fun DriveTab(
     fun loadCurrentFolder() {
         val currentId = folderStack.lastOrNull()?.first ?: rootFolderId
         if (!isConfigured) return
-        scope.launch {
+        loadJob?.cancel()
+        searchQuery = ""
+        loadJob = scope.launch {
             isLoading = true
+            isLoadingMore = false
             errorMsg = null
-            GoogleDriveClient.listFolder(currentId, accessToken, apiKey)
-                .onSuccess { list -> driveItems = list }
-                .onFailure { err ->
-                    driveItems = emptyList()
-                    errorMsg = err.message ?: "Failed to load Google Drive folder"
+            driveItems = emptyList()
+            val result = GoogleDriveClient.listFolder(
+                folderId = currentId,
+                accessToken = accessToken,
+                apiKey = apiKey,
+                onProgress = { partial, isDone ->
+                    driveItems = partial
+                    isLoading = false
+                    isLoadingMore = !isDone
                 }
+            )
+            result.onSuccess { list ->
+                driveItems = list
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    if (driveItems.isEmpty()) {
+                        errorMsg = err.message ?: "Failed to load Google Drive folder"
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Loaded ${driveItems.size} items (stopped early: ${err.message})",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
             isLoading = false
+            isLoadingMore = false
         }
     }
 
@@ -130,10 +161,24 @@ fun DriveTab(
         }
     }
 
+    val folderCount = remember(driveItems) { driveItems.count { it.isFolder } }
+    val playableCount = remember(driveItems) { driveItems.size - folderCount }
+
     val playableDriveMedia = remember(driveItems, accessToken, apiKey) {
         driveItems.filterNot { it.isFolder }.map {
             GoogleDriveClient.toMediaItem(it, accessToken, apiKey)
         }
+    }
+    val playableIndexById = remember(playableDriveMedia) {
+        val map = HashMap<String, Int>(playableDriveMedia.size)
+        playableDriveMedia.forEachIndexed { i, m -> map[m.id] = i }
+        map
+    }
+
+    val filteredDriveItems = remember(driveItems, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) driveItems
+        else driveItems.filter { it.name.contains(q, ignoreCase = true) }
     }
 
     val savedMediaItems = remember(savedLinks, accessToken, apiKey) {
@@ -297,10 +342,13 @@ fun DriveTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (folderStack.size > 1) {
-                    IconButton(onClick = {
-                        folderStack.removeAt(folderStack.lastIndex)
-                        loadCurrentFolder()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            folderStack.removeAt(folderStack.lastIndex)
+                            loadCurrentFolder()
+                        },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
+                    ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Up", tint = TextPrimary)
                     }
                 }
@@ -315,19 +363,66 @@ fun DriveTab(
                     )
                     if (!isConfigured) {
                         Text("Optional: connect API Key or OAuth token to browse & shuffle folders", color = TextSecondary, fontSize = 11.sp)
+                    } else {
+                        val countText = when {
+                            isLoading -> "Loading folder contents…"
+                            isLoadingMore -> "Loaded ${driveItems.size} items (${playableCount} videos${if (folderCount > 0) ", $folderCount folders" else ""}) • Loading more…"
+                            else -> "${driveItems.size} total • $playableCount video${if (playableCount == 1) "" else "s"}" +
+                                if (folderCount > 0) " • $folderCount folder${if (folderCount == 1) "" else "s"}" else ""
+                        }
+                        Text(
+                            text = countText,
+                            color = if (isLoadingMore) IndigoAccent else ElectricCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 if (isConfigured && playableDriveMedia.isNotEmpty()) {
-                    TextButton(onClick = { onPlayQueue(playableDriveMedia, 0, true) }) {
+                    TextButton(
+                        onClick = { onPlayQueue(playableDriveMedia, 0, true) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp), IndigoAccent)
+                    ) {
                         Icon(Icons.Rounded.Shuffle, contentDescription = null, tint = IndigoAccent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Shuffle", color = IndigoAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Shuffle ($playableCount)", color = IndigoAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
-                    TextButton(onClick = { onPlayQueue(playableDriveMedia, 0, false) }) {
+                    TextButton(
+                        onClick = { onPlayQueue(playableDriveMedia, 0, false) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp), ElectricCyan)
+                    ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
                         Text("Play", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+
+        if (isConfigured && driveItems.size > 20) {
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search ${driveItems.size} items in this folder…", color = TextSecondary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear search", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ElectricCyan,
+                        unfocusedBorderColor = OutlineSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
@@ -366,17 +461,17 @@ fun DriveTab(
                     }
                 }
             }
-        } else if (driveItems.isEmpty()) {
+        } else if (filteredDriveItems.isEmpty()) {
             item {
                 Text(
-                    text = "No videos or folders found in this Drive folder.",
+                    text = if (searchQuery.isNotBlank()) "No files match \"$searchQuery\"." else "No videos or folders found in this Drive folder.",
                     color = TextSecondary,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
             }
         } else {
-            items(driveItems, key = { it.id }) { item ->
+            items(filteredDriveItems, key = { it.id }) { item ->
                 Surface(
                     color = SurfaceDark,
                     shape = RoundedCornerShape(12.dp),
@@ -389,7 +484,7 @@ fun DriveTab(
                                 folderStack.add(item.id to item.name)
                                 loadCurrentFolder()
                             } else {
-                                val idx = playableDriveMedia.indexOfFirst { it.id == "gdrive_${item.id}" }.coerceAtLeast(0)
+                                val idx = playableIndexById["gdrive_${item.id}"] ?: 0
                                 onPlayQueue(playableDriveMedia, idx, false)
                             }
                         }
@@ -425,6 +520,19 @@ fun DriveTab(
                                 fontSize = 11.sp
                             )
                         }
+                    }
+                }
+            }
+            if (isLoadingMore) {
+                item(key = "drive_loading_more_footer") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(color = ElectricCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Loading remaining videos… (${driveItems.size} loaded)", color = TextSecondary, fontSize = 12.sp)
                     }
                 }
             }

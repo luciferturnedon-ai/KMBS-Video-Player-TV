@@ -261,7 +261,7 @@ fun LibraryScreen(
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text("KMBS Video Player TV", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                                Text("v2.0 TV • EXO 4K + VLC • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                Text("v2.1 TV • EXO 4K + VLC • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     },

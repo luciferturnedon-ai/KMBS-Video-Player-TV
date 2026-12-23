@@ -35,7 +35,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
-            TAG="v2.0.0"
+            TAG="v2.1.0"
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -55,16 +55,16 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
           else
             gh release create "$RELEASE_TAG" "$APK_FILE" \
-              --title "KMBS Video Player TV $RELEASE_TAG (EXO 4K + VLC Dual Engine)" \
+              --title "KMBS Video Player TV $RELEASE_TAG (3000+ Drive, H/V Crop, Audio Sync)" \
               --notes "Dedicated **Android TV / Google TV / Fire TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
 
           ### Install
-          Download \`$APK_FILE\` onto your TV and install directly over v1.0.0-tv (Android 7.0 / API 24+).
+          Download \`$APK_FILE\` onto your TV and install directly over v2.0.0-tv (Android 7.0 / API 24+).
 
-          ### What's Fixed in v2.0.0-tv
-          - **True 4K & 1080p Hardware Playback (Local + Google Drive):** Added **AndroidX Media3 (ExoPlayer 1.5.1)** with a single zero-copy \`SurfaceView\` as the default \`EXO 4K\` engine — fixes blank screens on downloaded and streamed 4K videos and eliminates LibVLC dual-surface HWC plane conflicts
-          - **Automatic Dual-Engine Fallback:** Seamless fallback \`EXO 4K\` → \`VLC HW+\` → \`VLC HW\` → \`VLC JNI\` → \`VLC SW\` (including a 5.5s first-frame blank-screen watchdog and automatic routing of exotic formats/SMB/Cast to LibVLC)
-          - **Fixed LibVLC Fallback Bugs:** Removed forced \`:no-mediacodec-dr\` from \`HW+\`, fixed duplicate \`:codec=\` override in \`HW-JNI\`, removed heavy global frame-drop/time-stretch flags, and lazy-loads \`libvlc.so\` only when needed (~60 MB less RAM at startup)
-          - **Much Smoother UI & TV Remote Navigation:** Decoupled playback position into a separate \`StateFlow<Long>\` (stops full-screen Compose recomposition during playback), removed duplicate D-Pad focus stops in \`tvFocusHighlight\`, and disabled multi-touch gesture detectors on non-touch Android TVs
-          - **Live Codec Readout:** Shows active engine, resolution, and codec (e.g., \`4K HEVC\`) in the player top bar"
+          ### What's New in v2.1.0-tv
+          - **Full Google Drive & Shared Drive Pagination (3,000+ files per folder):** Loops through every \`nextPageToken\` page (\`pageSize=1000\`, deduplicated, progressive streaming into UI, auto-cancels on folder switch) — never stops at 200 files again
+          - **Folder Item Count at Top + In-Folder Search:** Displays live total, video count, and subfolder count (e.g., \`3,240 total • 3,230 videos • 10 folders\`) with a search bar when folders contain 20+ items
+          - **Full-Folder Shuffle Queue:** Pressing \`Shuffle (N)\` queues **every single video** in that folder (all 3,000+ files) with keyed \`LazyColumn\` queue rows
+          - **Fixed Crop & Independent Horizontal / Vertical Widening (Buttons Only):** Adjusts real \`SurfaceView\` pixel dimensions on \`EXO 4K\` and aspect/scale on \`VLC\` so widening Horizontal leaves Vertical completely locked (and vice versa). All sliders replaced with TV-remote-friendly buttons (\`-10% / -5% / -2% / +2% / +5% / +10%\`, preset chips, \`W±1 / H±1\`, and \`Reset All\`)
+          - **Audio Sync (Buttons Only):** New live **Audio Sync** panel with **Hasten** (\`-500 / -250 / -100 / -50 / -25 ms\`), **Delay** (\`+25 / +50 / +100 / +250 / +500 ms\`), and **Reset (0 ms)** buttons working live on both \`EXO 4K\` and \`VLC\`"
           fi

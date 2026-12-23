@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.view.Gravity
+import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes as Media3AudioAttributes
@@ -33,6 +35,11 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -58,11 +65,13 @@ import org.videolan.libvlc.RendererDiscoverer
 import org.videolan.libvlc.RendererItem
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCVideoLayout
+import java.util.ArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 data class PlaybackUiState(
@@ -83,6 +92,9 @@ data class PlaybackUiState(
     val customAspectWidth: Float = 16f,
     val customAspectHeight: Float = 9f,
     val customScalePercent: Float = 100f,
+    val cropWidthPercent: Float = 100f,
+    val cropHeightPercent: Float = 100f,
+    val audioDelayMs: Long = 0L,
     val audioOnlyMode: Boolean = false,
     val backgroundPlayEnabled: Boolean = true,
     val videoCodecBadge: String? = null,
@@ -144,6 +156,14 @@ object PlayerEngine {
     private var exoHasRenderedFirstFrame = false
     private var exoHasVideoTrack = false
     private var exoFirstFrameWatchdog: Runnable? = null
+    @Volatile
+    private var exoAudioDelayUs: Long = 0L
+    @Volatile
+    private var lastVideoWidth: Int = 1920
+    @Volatile
+    private var lastVideoHeight: Int = 1080
+    @Volatile
+    private var lastVideoPixelRatio: Float = 1f
 
     // ===== Fallback Engine: LibVLC 3.7.0 (lazy-loaded only when needed!) =====
     @Volatile
@@ -337,7 +357,35 @@ object PlayerEngine {
         val trackSelector = DefaultTrackSelector(ctx)
         exoTrackSelector = trackSelector
 
-        val renderersFactory = DefaultRenderersFactory(ctx)
+        val renderersFactory = object : DefaultRenderersFactory(ctx) {
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>
+            ) {
+                val offsetAudioRenderer = object : MediaCodecAudioRenderer(
+                    context,
+                    codecAdapterFactory,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener,
+                    audioSink
+                ) {
+                    override fun getPositionUs(): Long {
+                        // Negative exoAudioDelayUs hastens audio (audio plays earlier than video);
+                        // positive exoAudioDelayUs delays audio (audio plays later than video).
+                        return (super.getPositionUs() + exoAudioDelayUs).coerceAtLeast(0L)
+                    }
+                }
+                out.add(offsetAudioRenderer)
+            }
+        }
             .setEnableDecoderFallback(true)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
 
@@ -395,6 +443,7 @@ object PlayerEngine {
                             _positionMs.value = pendingResumeMs
                         }
                         applyExoAudioFx(exo.audioSessionId, _state.value.equalizer)
+                        attachedExoView?.let { v -> applyExoAspectInternal(v, _state.value) }
                         scheduleExoProgressPolling()
                         if (exoHasVideoTrack && !exoHasRenderedFirstFrame && !_state.value.audioOnlyMode) {
                             startExoFirstFrameWatchdog(loadGeneration.get())
@@ -432,6 +481,7 @@ object PlayerEngine {
                 exoHasRenderedFirstFrame = true
                 cancelExoFirstFrameWatchdog()
                 cancelOpenWatchdog()
+                attachedExoView?.let { v -> applyExoAspectInternal(v, _state.value) }
                 _state.update { it.copy(isBuffering = false, statusNotice = null) }
             }
 
@@ -439,6 +489,12 @@ object PlayerEngine {
                 if (!_state.value.usesExoPlayer) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     exoHasVideoTrack = true
+                    lastVideoWidth = videoSize.width
+                    lastVideoHeight = videoSize.height
+                    lastVideoPixelRatio = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
+                    attachedExoView?.let { v ->
+                        mainHandler.post { applyExoAspectInternal(v, _state.value) }
+                    }
                     val resLabel = "${videoSize.width}×${videoSize.height}"
                     val curBadge = _state.value.videoCodecBadge
                     if (curBadge == null || !curBadge.contains(resLabel)) {
@@ -1273,6 +1329,7 @@ object PlayerEngine {
 
             mp.media = media
             mp.rate = snapshot.playbackSpeed
+            mp.audioDelay = snapshot.audioDelayMs * 1000L
             applyVlcAspectAndScaleInternal(mp, snapshot)
             mp.volume = snapshot.equalizer.volumeBoostPercent.coerceIn(0, 200)
             mp.play()
@@ -1522,17 +1579,21 @@ object PlayerEngine {
     }
 
     fun setAspectConfig(
-        mode: AspectMode,
+        mode: AspectMode = _state.value.aspectMode,
         customW: Float = _state.value.customAspectWidth,
         customH: Float = _state.value.customAspectHeight,
-        scalePercent: Float = _state.value.customScalePercent
+        scalePercent: Float = _state.value.customScalePercent,
+        cropWidthPercent: Float = _state.value.cropWidthPercent,
+        cropHeightPercent: Float = _state.value.cropHeightPercent
     ) {
         _state.update {
             it.copy(
                 aspectMode = mode,
                 customAspectWidth = customW.coerceIn(1f, 32f),
                 customAspectHeight = customH.coerceIn(1f, 32f),
-                customScalePercent = scalePercent.coerceIn(50f, 300f)
+                customScalePercent = scalePercent.coerceIn(50f, 300f),
+                cropWidthPercent = cropWidthPercent.coerceIn(50f, 250f),
+                cropHeightPercent = cropHeightPercent.coerceIn(50f, 250f)
             )
         }
         val snapshot = _state.value
@@ -1546,21 +1607,134 @@ object PlayerEngine {
         }
     }
 
-    private fun applyExoAspectInternal(view: PlayerView, s: PlaybackUiState) {
-        view.resizeMode = when (s.aspectMode) {
-            AspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-            AspectMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+    fun setAudioDelayMs(delayMs: Long) {
+        val clamped = delayMs.coerceIn(-5_000L, 5_000L)
+        exoAudioDelayUs = clamped * 1000L
+        _state.update { it.copy(audioDelayMs = clamped) }
+        if (!_state.value.usesExoPlayer) {
+            vlcExecutor.execute {
+                runCatching { _mediaPlayer?.audioDelay = clamped * 1000L }
+            }
         }
-        val scale = if (abs(s.customScalePercent - 100f) < 1f) 1f else (s.customScalePercent / 100f)
+    }
+
+    fun adjustAudioDelayMs(deltaMs: Long) {
+        setAudioDelayMs(_state.value.audioDelayMs + deltaMs)
+    }
+
+    private fun targetPresetRatio(s: PlaybackUiState, videoRatio: Float): Float {
+        return when (s.aspectMode) {
+            AspectMode.RATIO_16_9 -> 16f / 9f
+            AspectMode.RATIO_16_10 -> 16f / 10f
+            AspectMode.RATIO_4_3 -> 4f / 3f
+            AspectMode.RATIO_2_1 -> 2f / 1f
+            AspectMode.RATIO_21_9 -> 21f / 9f
+            AspectMode.RATIO_239_1 -> 2.39f
+            AspectMode.RATIO_5_4 -> 5f / 4f
+            AspectMode.CUSTOM -> (s.customAspectWidth / s.customAspectHeight.coerceAtLeast(1f)).coerceIn(0.25f, 8f)
+            else -> videoRatio
+        }
+    }
+
+    /**
+     * Adjusts real pixel LayoutParams on ExoPlayer's `exo_content_frame` (wrapping the hardware SurfaceView)
+     * instead of relying on transform scaleX/scaleY, which many Android TV HWComposers ignore.
+     * Widening Horizontal ONLY changes width; widening Vertical ONLY changes height!
+     */
+    private fun applyExoAspectInternal(view: PlayerView, s: PlaybackUiState) {
+        val contentFrame = view.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+            ?: return
+        val parentW = view.width
+        val parentH = view.height
+        if (parentW <= 0 || parentH <= 0) {
+            view.post { if (attachedExoView === view) applyExoAspectInternal(view, _state.value) }
+            return
+        }
+
+        val vW = lastVideoWidth.coerceAtLeast(1)
+        val vH = lastVideoHeight.coerceAtLeast(1)
+        val videoRatio = ((vW.toFloat() * lastVideoPixelRatio) / vH.toFloat()).coerceIn(0.25f, 8f)
+        val screenRatio = parentW.toFloat() / parentH.toFloat()
+
+        // Step 1: base frame dimensions from the chosen preset mode
+        val baseW: Float
+        val baseH: Float
+        when (s.aspectMode) {
+            AspectMode.FILL -> {
+                if (videoRatio > screenRatio) {
+                    baseH = parentH.toFloat()
+                    baseW = baseH * videoRatio
+                } else {
+                    baseW = parentW.toFloat()
+                    baseH = baseW / videoRatio
+                }
+            }
+            AspectMode.STRETCH -> {
+                baseW = parentW.toFloat()
+                baseH = parentH.toFloat()
+            }
+            AspectMode.ORIGINAL -> {
+                baseW = vW.toFloat()
+                baseH = vH.toFloat()
+            }
+            else -> {
+                val desiredRatio = targetPresetRatio(s, videoRatio)
+                if (desiredRatio > screenRatio) {
+                    baseW = parentW.toFloat()
+                    baseH = baseW / desiredRatio
+                } else {
+                    baseH = parentH.toFloat()
+                    baseW = baseH * desiredRatio
+                }
+            }
+        }
+
+        // Step 2: apply independent Horizontal & Vertical widening + optional uniform zoom
+        val zoom = s.customScalePercent / 100f
+        val hFactor = (s.cropWidthPercent / 100f) * zoom
+        val vFactor = (s.cropHeightPercent / 100f) * zoom
+        val finalW = (baseW * hFactor).roundToInt().coerceIn(64, parentW * 4)
+        val finalH = (baseH * vFactor).roundToInt().coerceIn(64, parentH * 4)
+
+        // Force FILL so AspectRatioFrameLayout & PlayerView honor our exact pixel dimensions verbatim
+        view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+        contentFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL)
+        contentFrame.setAspectRatio(0f)
+
+        val lp = (contentFrame.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(finalW, finalH, Gravity.CENTER)
+        if (lp.width != finalW || lp.height != finalH || lp.gravity != Gravity.CENTER) {
+            lp.width = finalW
+            lp.height = finalH
+            lp.gravity = Gravity.CENTER
+            contentFrame.layoutParams = lp
+        }
         view.videoSurfaceView?.let { sv ->
-            sv.scaleX = scale
-            sv.scaleY = scale
+            sv.scaleX = 1f
+            sv.scaleY = 1f
         }
     }
 
     private fun applyVlcAspectAndScaleInternal(mp: MediaPlayer, s: PlaybackUiState) {
         runCatching {
+            val hRatio = s.cropWidthPercent / 100f
+            val vRatio = s.cropHeightPercent / 100f
+            val hasCustomHV = abs(s.cropWidthPercent - 100f) > 0.5f || abs(s.cropHeightPercent - 100f) > 0.5f
+
+            if (hasCustomHV) {
+                val baseRatio = targetPresetRatio(
+                    s,
+                    (lastVideoWidth.toFloat() / lastVideoHeight.coerceAtLeast(1).toFloat()).coerceIn(0.25f, 8f)
+                )
+                val stretchedRatio = (baseRatio * (hRatio / vRatio.coerceAtLeast(0.1f))).coerceIn(0.25f, 8f)
+                val wInt = (stretchedRatio * 1000f).roundToInt().coerceAtLeast(100)
+                mp.aspectRatio = "$wInt:1000"
+                mp.videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
+                val zoomScale = maxOf(hRatio, vRatio) * (s.customScalePercent / 100f)
+                mp.scale = if (abs(zoomScale - 1f) < 0.01f) 0f else zoomScale
+                return@runCatching
+            }
+
             when (s.aspectMode) {
                 AspectMode.FIT -> {
                     mp.aspectRatio = null

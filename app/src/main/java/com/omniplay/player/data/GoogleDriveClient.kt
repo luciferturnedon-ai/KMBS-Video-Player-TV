@@ -5,6 +5,8 @@ import com.omniplay.player.model.MediaItem
 import com.omniplay.player.model.MediaKind
 import com.omniplay.player.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -14,6 +16,9 @@ import java.net.URL
 import java.net.URLEncoder
 
 object GoogleDriveClient {
+
+    private const val PAGE_SIZE = 1000
+    private const val MAX_PAGES = 500 // Safety cap: up to 500,000 items per folder
 
     /**
      * Extracts a Google Drive file or folder ID from common share URLs or raw IDs.
@@ -32,7 +37,6 @@ object GoogleDriveClient {
             val match = p.find(trimmed)
             if (match != null) return match.groupValues[1]
         }
-        // Raw Drive ID
         if (trimmed.matches(Regex("[a-zA-Z0-9_-]{18,}"))) {
             return trimmed
         }
@@ -83,10 +87,18 @@ object GoogleDriveClient {
         )
     }
 
+    /**
+     * Loads EVERY video, audio, and subfolder in a Google Drive / Shared Drive folder by paginating
+     * through all `nextPageToken` pages (1,000 items per request — handles 3,000+ / 50,000+ files cleanly).
+     *
+     * Calls [onProgress] on Dispatchers.Main after each page arrives so the first 1,000 items appear immediately
+     * while the remaining pages stream in without blocking the TV UI.
+     */
     suspend fun listFolder(
         folderId: String,
         accessToken: String,
-        apiKey: String
+        apiKey: String,
+        onProgress: (partialItems: List<DriveItem>, isComplete: Boolean) -> Unit = { _, _ -> }
     ): Result<List<DriveItem>> = withContext(Dispatchers.IO) {
         if (accessToken.isBlank() && apiKey.isBlank()) {
             return@withContext Result.failure(
@@ -98,50 +110,92 @@ object GoogleDriveClient {
                 "mimeType = 'application/vnd.google-apps.folder' or " +
                 "mimeType contains 'video/' or " +
                 "mimeType contains 'audio/' or " +
-                "name contains '.mkv' or name contains '.avi' or name contains '.flv' or name contains '.ts' or name contains '.wmv' or name contains '.mov' or name contains '.flac'" +
+                "name contains '.mkv' or name contains '.mp4' or name contains '.avi' or " +
+                "name contains '.flv' or name contains '.ts' or name contains '.m2ts' or " +
+                "name contains '.wmv' or name contains '.mov' or name contains '.webm' or " +
+                "name contains '.vob' or name contains '.rmvb' or name contains '.divx' or " +
+                "name contains '.m4v' or name contains '.flac'" +
                 ")"
             val encodedQuery = URLEncoder.encode(query, "UTF-8")
-            val fields = URLEncoder.encode("files(id,name,mimeType,size)", "UTF-8")
+            val fields = URLEncoder.encode("nextPageToken,files(id,name,mimeType,size)", "UTF-8")
             val keyParam = if (accessToken.isBlank() && apiKey.isNotBlank()) {
                 "&key=${URLEncoder.encode(apiKey, "UTF-8")}"
             } else ""
-            val urlStr = "https://www.googleapis.com/drive/v3/files?q=$encodedQuery&fields=$fields&pageSize=200&orderBy=folder,name&supportsAllDrives=true&includeItemsFromAllDrives=true$keyParam"
 
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                if (accessToken.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer $accessToken")
+            val allItems = ArrayList<DriveItem>(PAGE_SIZE)
+            val seenIds = HashSet<String>(PAGE_SIZE)
+            var pageToken: String? = null
+            var pageCount = 0
+
+            do {
+                currentCoroutineContext().ensureActive()
+                val tokenParam = if (!pageToken.isNullOrBlank()) {
+                    "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}"
+                } else ""
+                val urlStr = "https://www.googleapis.com/drive/v3/files" +
+                    "?q=$encodedQuery" +
+                    "&fields=$fields" +
+                    "&pageSize=$PAGE_SIZE" +
+                    "&orderBy=folder,name" +
+                    "&supportsAllDrives=true" +
+                    "&includeItemsFromAllDrives=true" +
+                    "$tokenParam$keyParam"
+
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 25_000
+                    if (accessToken.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer $accessToken")
+                    }
                 }
-            }
 
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } } ?: ""
-            conn.disconnect()
-
-            if (code !in 200..299) {
-                val msg = runCatching {
-                    JSONObject(body).optJSONObject("error")?.optString("message")
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP $code from Google Drive API"
-                throw RuntimeException(msg)
-            }
-
-            val files = JSONObject(body).optJSONArray("files") ?: return@runCatching emptyList()
-            buildList {
-                for (i in 0 until files.length()) {
-                    val o = files.getJSONObject(i)
-                    add(
-                        DriveItem(
-                            id = o.getString("id"),
-                            name = o.optString("name", "Untitled"),
-                            mimeType = o.optString("mimeType", "application/octet-stream"),
-                            sizeBytes = o.optString("size", "0").toLongOrNull() ?: 0L
-                        )
-                    )
+                val code: Int
+                val body: String
+                try {
+                    code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    body = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } } ?: ""
+                } finally {
+                    conn.disconnect()
                 }
-            }
+
+                if (code !in 200..299) {
+                    val msg = runCatching {
+                        JSONObject(body).optJSONObject("error")?.optString("message")
+                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP $code from Google Drive API"
+                    throw RuntimeException(msg)
+                }
+
+                val json = JSONObject(body)
+                val files = json.optJSONArray("files")
+                if (files != null) {
+                    for (i in 0 until files.length()) {
+                        val o = files.getJSONObject(i)
+                        val id = o.getString("id")
+                        if (seenIds.add(id)) {
+                            allItems.add(
+                                DriveItem(
+                                    id = id,
+                                    name = o.optString("name", "Untitled"),
+                                    mimeType = o.optString("mimeType", "application/octet-stream"),
+                                    sizeBytes = o.optString("size", "0").toLongOrNull() ?: 0L
+                                )
+                            )
+                        }
+                    }
+                }
+
+                pageToken = json.optString("nextPageToken", "").takeIf { it.isNotBlank() }
+                pageCount++
+                val isDone = pageToken == null || pageCount >= MAX_PAGES
+                val snapshot = allItems.toList()
+                withContext(Dispatchers.Main) {
+                    onProgress(snapshot, isDone)
+                }
+            } while (pageToken != null && pageCount < MAX_PAGES)
+
+            allItems.toList()
         }
     }
 }

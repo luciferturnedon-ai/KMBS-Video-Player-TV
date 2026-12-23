@@ -91,6 +91,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -120,6 +121,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -200,6 +202,7 @@ fun PlayerScreen(
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
+    var showAudioSyncSheet by remember { mutableStateOf(false) }
     var showAspectSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
@@ -288,7 +291,7 @@ fun PlayerScreen(
     }
 
     val anySheetOpen = showAudioSheet || showSubtitleSheet || showSpeedSheet || showEqSheet ||
-        showAspectSheet || showQueueSheet || showSleepSheet || showCastSheet || showInfoDialog
+        showAudioSyncSheet || showAspectSheet || showQueueSheet || showSleepSheet || showCastSheet || showInfoDialog
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -462,8 +465,13 @@ fun PlayerScreen(
         // Dual-engine video surface:
         // - EXO 4K (default): Native Media3 PlayerView with single zero-copy SurfaceView (fixes 4K blank screen & lag on TVs!)
         // - VLC fallback: LibVLC VLCVideoLayout for exotic formats / Cast / software decode
+        val needsCropClip = pinchZoom > 1.01f ||
+            state.cropWidthPercent > 100.5f ||
+            state.cropHeightPercent > 100.5f ||
+            state.customScalePercent > 100.5f
         val surfaceModifier = Modifier
             .fillMaxSize()
+            .then(if (needsCropClip) Modifier.clipToBounds() else Modifier)
             .then(
                 if (pinchZoom > 1.01f) {
                     Modifier.graphicsLayer(
@@ -1041,7 +1049,18 @@ fun PlayerScreen(
                         ControlChipButton(Icons.Rounded.Equalizer, "EQ & Boost", active = state.equalizer.enabled || state.equalizer.volumeBoostPercent > 100) {
                             showEqSheet = true
                         }
-                        ControlChipButton(Icons.Rounded.AspectRatio, state.aspectMode.label, active = state.aspectMode != com.omniplay.player.model.AspectMode.FIT) {
+                        ControlChipButton(
+                            Icons.Rounded.Sync,
+                            if (state.audioDelayMs != 0L) "Sync ${if (state.audioDelayMs > 0) "+" else ""}${state.audioDelayMs}ms" else "Audio Sync",
+                            active = state.audioDelayMs != 0L
+                        ) {
+                            showAudioSyncSheet = true
+                        }
+                        val cropModified = state.aspectMode != com.omniplay.player.model.AspectMode.FIT ||
+                            kotlin.math.abs(state.cropWidthPercent - 100f) > 0.5f ||
+                            kotlin.math.abs(state.cropHeightPercent - 100f) > 0.5f ||
+                            kotlin.math.abs(state.customScalePercent - 100f) > 0.5f
+                        ControlChipButton(Icons.Rounded.AspectRatio, "Crop • ${state.aspectMode.label}", active = cropModified) {
                             showAspectSheet = true
                         }
                         ControlChipButton(Icons.Rounded.Audiotrack, "Audio") {
@@ -1093,11 +1112,14 @@ fun PlayerScreen(
 
     // Bottom Sheets & Dialogs
     if (showEqSheet) EqualizerBoostSheet(state.equalizer) { showEqSheet = false }
+    if (showAudioSyncSheet) AudioSyncSheet(state.audioDelayMs) { showAudioSyncSheet = false }
     if (showAspectSheet) AspectRatioSheet(
         aspectMode = state.aspectMode,
         customWidth = state.customAspectWidth,
         customHeight = state.customAspectHeight,
         scalePercent = state.customScalePercent,
+        cropWidthPercent = state.cropWidthPercent,
+        cropHeightPercent = state.cropHeightPercent,
         onResetPinchZoom = { pinchZoom = 1f; panX = 0f; panY = 0f },
         onDismiss = { showAspectSheet = false }
     )

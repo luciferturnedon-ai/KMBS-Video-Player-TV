@@ -5,6 +5,8 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@android:color/black"
+    android:clipChildren="true"
+    android:clipToPadding="true"
     android:keepScreenOn="true"
     app:keep_content_on_player_reset="false"
     app:resize_mode="fit"

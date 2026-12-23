@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,6 +77,7 @@ import com.omniplay.player.ui.theme.SurfaceDark
 import com.omniplay.player.ui.theme.SurfaceElevated
 import com.omniplay.player.ui.theme.TextPrimary
 import com.omniplay.player.ui.theme.TextSecondary
+import com.omniplay.player.ui.theme.tvFocusHighlight
 import com.omniplay.player.util.FormatUtils
 import kotlin.math.roundToInt
 
@@ -224,7 +226,155 @@ fun AspectRatioSheet(
     customWidth: Float,
     customHeight: Float,
     scalePercent: Float,
+    cropWidthPercent: Float,
+    cropHeightPercent: Float,
     onResetPinchZoom: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = SurfaceDark) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 580.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Crop & Aspect Ratio", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = {
+                        PlayerEngine.setAspectConfig(
+                            mode = AspectMode.FIT,
+                            customW = 16f,
+                            customH = 9f,
+                            scalePercent = 100f,
+                            cropWidthPercent = 100f,
+                            cropHeightPercent = 100f
+                        )
+                        onResetPinchZoom()
+                    },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
+                    Text("Reset All", color = ElectricCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+            Text("Use remote buttons to pick a preset or widen Horizontal / Vertical independently.", color = TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+
+            // Preset Aspect Ratio Buttons
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AspectMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = aspectMode == mode,
+                        onClick = { PlayerEngine.setAspectConfig(mode = mode) },
+                        label = { Text(mode.label, fontSize = 12.sp, fontWeight = if (aspectMode == mode) FontWeight.Bold else FontWeight.Medium) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricCyan.copy(alpha = 0.24f),
+                            selectedLabelColor = ElectricCyan
+                        ),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            HorizontalDivider(color = OutlineSubtle)
+            Spacer(Modifier.height(12.dp))
+
+            // Independent Horizontal Widening (Vertical stays LOCKED!)
+            ButtonAdjustSection(
+                title = "Horizontal Width (Vertical locked)",
+                valueText = "${cropWidthPercent.roundToInt()}%",
+                accent = ElectricCyan,
+                onReset = { PlayerEngine.setAspectConfig(cropWidthPercent = 100f) },
+                steps = listOf(
+                    "-10%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent - 10f) },
+                    "-5%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent - 5f) },
+                    "-2%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent - 2f) },
+                    "+2%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent + 2f) },
+                    "+5%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent + 5f) },
+                    "+10%" to { PlayerEngine.setAspectConfig(cropWidthPercent = cropWidthPercent + 10f) }
+                )
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            // Independent Vertical Widening (Horizontal stays LOCKED!)
+            ButtonAdjustSection(
+                title = "Vertical Height (Horizontal locked)",
+                valueText = "${cropHeightPercent.roundToInt()}%",
+                accent = IndigoAccent,
+                onReset = { PlayerEngine.setAspectConfig(cropHeightPercent = 100f) },
+                steps = listOf(
+                    "-10%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent - 10f) },
+                    "-5%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent - 5f) },
+                    "-2%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent - 2f) },
+                    "+2%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent + 2f) },
+                    "+5%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent + 5f) },
+                    "+10%" to { PlayerEngine.setAspectConfig(cropHeightPercent = cropHeightPercent + 10f) }
+                )
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            // Uniform Zoom (both axes together)
+            ButtonAdjustSection(
+                title = "Uniform Zoom",
+                valueText = "${scalePercent.roundToInt()}%",
+                accent = SuccessMint,
+                onReset = { PlayerEngine.setAspectConfig(scalePercent = 100f) },
+                steps = listOf(
+                    "-10%" to { PlayerEngine.setAspectConfig(scalePercent = scalePercent - 10f) },
+                    "-5%" to { PlayerEngine.setAspectConfig(scalePercent = scalePercent - 5f) },
+                    "+5%" to { PlayerEngine.setAspectConfig(scalePercent = scalePercent + 5f) },
+                    "+10%" to { PlayerEngine.setAspectConfig(scalePercent = scalePercent + 10f) }
+                )
+            )
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = OutlineSubtle)
+            Spacer(Modifier.height(10.dp))
+
+            // Custom Ratio W:H buttons (no sliders!)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Custom W:H Ratio", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(
+                    "${customWidth.roundToInt()} : ${customHeight.roundToInt()}  (${String.format("%.2f", customWidth / customHeight.coerceAtLeast(1f))})",
+                    color = ElectricCyan,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StepAdjustButton("W -1", ElectricCyan) {
+                    PlayerEngine.setAspectConfig(mode = AspectMode.CUSTOM, customW = customWidth - 1f)
+                }
+                StepAdjustButton("W +1", ElectricCyan) {
+                    PlayerEngine.setAspectConfig(mode = AspectMode.CUSTOM, customW = customWidth + 1f)
+                }
+                StepAdjustButton("H -1", IndigoAccent) {
+                    PlayerEngine.setAspectConfig(mode = AspectMode.CUSTOM, customH = customHeight - 1f)
+                }
+                StepAdjustButton("H +1", IndigoAccent) {
+                    PlayerEngine.setAspectConfig(mode = AspectMode.CUSTOM, customH = customHeight + 1f)
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun AudioSyncSheet(
+    audioDelayMs: Long,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = SurfaceDark) {
@@ -235,85 +385,127 @@ fun AspectRatioSheet(
                 .padding(horizontal = 20.dp, vertical = 6.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Custom Aspect Ratio & Scale", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                TextButton(onClick = {
-                    PlayerEngine.setAspectConfig(AspectMode.FIT, 16f, 9f, 100f)
-                    onResetPinchZoom()
-                }) {
-                    Text("Reset", color = ElectricCyan, fontWeight = FontWeight.Bold)
+                Icon(Icons.Rounded.Sync, contentDescription = null, tint = ElectricCyan)
+                Spacer(Modifier.width(8.dp))
+                Text("Audio Sync", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = { PlayerEngine.setAudioDelayMs(0L) },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
+                    Text("Reset (0 ms)", color = ElectricCyan, fontWeight = FontWeight.Bold)
                 }
             }
-            Text("Like MX Player: choose a preset, set a custom W:H ratio, or fine-tune video scale.", color = TextSecondary, fontSize = 12.sp)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(6.dp))
+            val statusLabel = when {
+                audioDelayMs < 0L -> "Hastened (Earlier): ${audioDelayMs} ms"
+                audioDelayMs > 0L -> "Delayed (Later): +${audioDelayMs} ms"
+                else -> "In Sync (0 ms)"
+            }
+            Surface(
+                color = SurfaceElevated,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = statusLabel,
+                    color = if (audioDelayMs == 0L) SuccessMint else ElectricCyan,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+            Spacer(Modifier.height(14.dp))
 
+            Text("Hasten Audio (Play Audio Earlier)", color = ElectricCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                AspectMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = aspectMode == mode,
-                        onClick = { PlayerEngine.setAspectConfig(mode) },
-                        label = { Text(mode.label, fontSize = 12.sp) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
-                            selectedLabelColor = ElectricCyan
-                        )
-                    )
+                listOf(-500L, -250L, -100L, -50L, -25L).forEach { delta ->
+                    StepAdjustButton("$delta ms", ElectricCyan) {
+                        PlayerEngine.adjustAudioDelayMs(delta)
+                    }
                 }
             }
 
             Spacer(Modifier.height(14.dp))
-            HorizontalDivider(color = OutlineSubtle)
-            Spacer(Modifier.height(12.dp))
-
-            // Custom W:H sliders
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Custom Ratio", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text(
-                    "${customWidth.roundToInt()} : ${customHeight.roundToInt()}  (${String.format("%.2f", customWidth / customHeight.coerceAtLeast(1f))})",
-                    color = ElectricCyan,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Width", color = TextSecondary, fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                Slider(
-                    value = customWidth,
-                    onValueChange = { PlayerEngine.setAspectConfig(AspectMode.CUSTOM, customW = it) },
-                    valueRange = 1f..32f,
-                    colors = SliderDefaults.colors(thumbColor = ElectricCyan, activeTrackColor = ElectricCyan),
-                    modifier = Modifier.weight(1f)
-                )
-                Text("${customWidth.roundToInt()}", color = TextPrimary, fontSize = 12.sp, modifier = Modifier.width(28.dp))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Height", color = TextSecondary, fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                Slider(
-                    value = customHeight,
-                    onValueChange = { PlayerEngine.setAspectConfig(AspectMode.CUSTOM, customH = it) },
-                    valueRange = 1f..32f,
-                    colors = SliderDefaults.colors(thumbColor = IndigoAccent, activeTrackColor = IndigoAccent),
-                    modifier = Modifier.weight(1f)
-                )
-                Text("${customHeight.roundToInt()}", color = TextPrimary, fontSize = 12.sp, modifier = Modifier.width(28.dp))
-            }
-
+            Text("Delay Audio (Play Audio Later)", color = IndigoAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Video Scale / Zoom", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text("${scalePercent.roundToInt()}%", color = IndigoAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(25L, 50L, 100L, 250L, 500L).forEach { delta ->
+                    StepAdjustButton("+$delta ms", IndigoAccent) {
+                        PlayerEngine.adjustAudioDelayMs(delta)
+                    }
+                }
             }
-            Slider(
-                value = scalePercent,
-                onValueChange = { PlayerEngine.setAspectConfig(aspectMode, scalePercent = it) },
-                valueRange = 50f..300f,
-                colors = SliderDefaults.colors(thumbColor = IndigoAccent, activeTrackColor = IndigoAccent)
+
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "If voices happen AFTER lips move, press Hasten (-ms). If voices happen BEFORE lips move, press Delay (+ms). Works live on EXO 4K & VLC.",
+                color = TextSecondary,
+                fontSize = 11.sp
             )
-            Text("Tip: You can also pinch with two fingers on the video to zoom & pan!", color = TextSecondary, fontSize = 11.sp)
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(22.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ButtonAdjustSection(
+    title: String,
+    valueText: String,
+    accent: Color,
+    onReset: () -> Unit,
+    steps: List<Pair<String, () -> Unit>>
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            Text(valueText, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(6.dp))
+            TextButton(
+                onClick = onReset,
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+            ) {
+                Text("100%", color = TextSecondary, fontSize = 11.sp)
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            steps.forEach { (label, action) ->
+                StepAdjustButton(label = label, accent = accent, onClick = action)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepAdjustButton(
+    label: String,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = accent.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .tvFocusHighlight(RoundedCornerShape(10.dp), Color.White)
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = accent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+        )
     }
 }
 
@@ -335,10 +527,16 @@ fun QueueBottomSheet(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Play Queue (${queue.size})", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            IconButton(onClick = { PlayerEngine.shuffleQueueNow() }) {
+            IconButton(
+                onClick = { PlayerEngine.shuffleQueueNow() },
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
+            ) {
                 Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle", tint = if (shuffleEnabled) ElectricCyan else TextSecondary)
             }
-            IconButton(onClick = { PlayerEngine.cycleRepeatMode() }) {
+            IconButton(
+                onClick = { PlayerEngine.cycleRepeatMode() },
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
+            ) {
                 Icon(
                     imageVector = if (repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
                     contentDescription = "Repeat",
@@ -351,12 +549,16 @@ fun QueueBottomSheet(
             Text("Queue is empty.", color = TextSecondary, modifier = Modifier.padding(20.dp))
         } else {
             LazyColumn(modifier = Modifier.heightIn(max = 420.dp).padding(bottom = 24.dp)) {
-                itemsIndexed(queue) { idx, item ->
+                itemsIndexed(
+                    items = queue,
+                    key = { idx, item -> "${item.id}_$idx" }
+                ) { idx, item ->
                     val isCurrent = idx == currentIndex
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(if (isCurrent) ElectricCyan.copy(alpha = 0.1f) else Color.Transparent)
+                            .tvFocusHighlight(RoundedCornerShape(8.dp))
                             .clickable { PlayerEngine.jumpToQueueIndex(context, idx) }
                             .padding(start = 20.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
