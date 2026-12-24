@@ -35,7 +35,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
-            TAG="v2.1.0"
+            TAG="v2.2.0"
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -55,16 +55,15 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
           else
             gh release create "$RELEASE_TAG" "$APK_FILE" \
-              --title "KMBS Video Player TV $RELEASE_TAG (3000+ Drive, H/V Crop, Audio Sync)" \
+              --title "KMBS Video Player TV $RELEASE_TAG (Manual Engine Lock, Multi-Select, Resizable Grid)" \
               --notes "Dedicated **Android TV / Google TV / Fire TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
 
           ### Install
-          Download \`$APK_FILE\` onto your TV and install directly over v2.0.0-tv (Android 7.0 / API 24+).
+          Download \`$APK_FILE\` onto your TV and install directly over v2.1.0-tv (Android 7.0 / API 24+).
 
-          ### What's New in v2.1.0-tv
-          - **Full Google Drive & Shared Drive Pagination (3,000+ files per folder):** Loops through every \`nextPageToken\` page (\`pageSize=1000\`, deduplicated, progressive streaming into UI, auto-cancels on folder switch) — never stops at 200 files again
-          - **Folder Item Count at Top + In-Folder Search:** Displays live total, video count, and subfolder count (e.g., \`3,240 total • 3,230 videos • 10 folders\`) with a search bar when folders contain 20+ items
-          - **Full-Folder Shuffle Queue:** Pressing \`Shuffle (N)\` queues **every single video** in that folder (all 3,000+ files) with keyed \`LazyColumn\` queue rows
-          - **Fixed Crop & Independent Horizontal / Vertical Widening (Buttons Only):** Adjusts real \`SurfaceView\` pixel dimensions on \`EXO 4K\` and aspect/scale on \`VLC\` so widening Horizontal leaves Vertical completely locked (and vice versa). All sliders replaced with TV-remote-friendly buttons (\`-10% / -5% / -2% / +2% / +5% / +10%\`, preset chips, \`W±1 / H±1\`, and \`Reset All\`)
-          - **Audio Sync (Buttons Only):** New live **Audio Sync** panel with **Hasten** (\`-500 / -250 / -100 / -50 / -25 ms\`), **Delay** (\`+25 / +50 / +100 / +250 / +500 ms\`), and **Reset (0 ms)** buttons working live on both \`EXO 4K\` and \`VLC\`"
+          ### What's New in v2.2.0-tv
+          - **No Automatic Decoder Switching:** Disabled all auto-fallbacks during Google Drive buffering, errors, watchdogs, and file loads — your selected engine (\`EXO 4K\`, \`VLC HW+\`, \`VLC HW\`, \`VLC JNI\`, \`VLC SW\`) stays strictly locked until you switch it manually (full manual engine buttons added to the error overlay)
+          - **Multi-Select Folders & Videos + Queue / Shuffle:** Select any combination of **folders** and **video files** inside **Google Drive / Shared Drives** or **Local Library** and tap **Play Selected** or **Shuffle Selected** (recursively gathers every video inside selected Drive folders & subfolders with full pagination!)
+          - **Resizable Grid Layout in EVERY Folder (Small / Med / Large):** Shared, persisted **List / Grid** toggle with **Small / Med / Large** size buttons across **All Videos**, **Local Folders**, **every opened Local Folder**, and **every Google Drive / Shared Drive folder**
+          - **Crisp Google Drive Video Thumbnails:** Requests \`thumbnailLink\` from Drive API v3 and upgrades resolution (\`=s320\` / \`=s480\` / \`=s640\`) via an LRU-cached TV-safe loader so thumbnails look sharp even in Large grid mode"
           fi

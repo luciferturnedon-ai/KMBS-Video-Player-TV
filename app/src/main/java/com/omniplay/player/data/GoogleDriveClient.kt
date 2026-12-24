@@ -117,7 +117,7 @@ object GoogleDriveClient {
                 "name contains '.m4v' or name contains '.flac'" +
                 ")"
             val encodedQuery = URLEncoder.encode(query, "UTF-8")
-            val fields = URLEncoder.encode("nextPageToken,files(id,name,mimeType,size)", "UTF-8")
+            val fields = URLEncoder.encode("nextPageToken,files(id,name,mimeType,size,thumbnailLink)", "UTF-8")
             val keyParam = if (accessToken.isBlank() && apiKey.isNotBlank()) {
                 "&key=${URLEncoder.encode(apiKey, "UTF-8")}"
             } else ""
@@ -179,7 +179,8 @@ object GoogleDriveClient {
                                     id = id,
                                     name = o.optString("name", "Untitled"),
                                     mimeType = o.optString("mimeType", "application/octet-stream"),
-                                    sizeBytes = o.optString("size", "0").toLongOrNull() ?: 0L
+                                    sizeBytes = o.optString("size", "0").toLongOrNull() ?: 0L,
+                                    thumbnailUrl = o.optString("thumbnailLink", "").takeIf { it.isNotBlank() }
                                 )
                             )
                         }
@@ -196,6 +197,46 @@ object GoogleDriveClient {
             } while (pageToken != null && pageCount < MAX_PAGES)
 
             allItems.toList()
+        }
+    }
+
+    /**
+     * Recursively collects every playable video/audio file inside all selected folders
+     * (including nested subfolders) with full pagination and cycle protection.
+     */
+    suspend fun listPlayableRecursive(
+        folderIds: List<String>,
+        accessToken: String,
+        apiKey: String,
+        onStatus: (collectedCount: Int, folderNameHint: String) -> Unit = { _, _ -> }
+    ): Result<List<DriveItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pending = ArrayDeque<Pair<String, String>>()
+            folderIds.forEach { id -> pending.addLast(id to "Folder") }
+            val visitedFolders = HashSet<String>()
+            val collected = ArrayList<DriveItem>()
+            val seenFiles = HashSet<String>()
+
+            while (pending.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val (folderId, label) = pending.removeFirst()
+                if (!visitedFolders.add(folderId)) continue
+
+                val children = listFolder(folderId, accessToken, apiKey).getOrThrow()
+                for (item in children) {
+                    if (item.isFolder) {
+                        if (item.id !in visitedFolders) {
+                            pending.addLast(item.id to item.name)
+                        }
+                    } else if (seenFiles.add(item.id)) {
+                        collected.add(item)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    onStatus(collected.size, label)
+                }
+            }
+            collected.toList()
         }
     }
 }

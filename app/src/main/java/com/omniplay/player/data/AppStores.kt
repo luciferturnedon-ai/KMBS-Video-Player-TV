@@ -189,6 +189,14 @@ class GoogleDriveStore(context: Context) {
         get() = prefs.getString("root_folder_id", "root")?.ifBlank { "root" } ?: "root"
         set(value) = prefs.edit().putString("root_folder_id", value.trim().ifBlank { "root" }).apply()
 
+    var browserViewModeName: String
+        get() = prefs.getString("browser_view_mode", "LIST") ?: "LIST"
+        set(value) = prefs.edit().putString("browser_view_mode", value).apply()
+
+    var browserGridSizeName: String
+        get() = prefs.getString("browser_grid_size", "MEDIUM") ?: "MEDIUM"
+        set(value) = prefs.edit().putString("browser_grid_size", value).apply()
+
     fun loadSavedLinks(): List<DriveSavedLink> {
         val raw = prefs.getString("saved_links", null) ?: return emptyList()
         return runCatching {

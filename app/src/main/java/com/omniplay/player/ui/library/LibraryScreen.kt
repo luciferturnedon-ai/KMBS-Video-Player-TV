@@ -11,9 +11,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +25,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -31,10 +39,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
@@ -95,7 +108,9 @@ import androidx.compose.ui.unit.sp
 import com.omniplay.player.data.GoogleDriveStore
 import com.omniplay.player.data.MediaScanner
 import com.omniplay.player.data.NetworkServerStore
+import com.omniplay.player.model.BrowserViewMode
 import com.omniplay.player.model.CustomPlaylist
+import com.omniplay.player.model.GridSize
 import com.omniplay.player.model.HistoryEntry
 import com.omniplay.player.model.MediaFolder
 import com.omniplay.player.model.MediaItem
@@ -128,7 +143,7 @@ private enum class LibraryFilter(val label: String) {
 
 private val thumbnailCache = object : LruCache<String, Bitmap>(48) {}
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(
     videos: List<MediaItem>,
@@ -160,6 +175,39 @@ fun LibraryScreen(
     var mainTab by remember { mutableStateOf(MainTab.LIBRARY) }
     var libFilter by remember { mutableStateOf(LibraryFilter.VIDEOS) }
     var openFolderName by remember { mutableStateOf<String?>(null) }
+
+    var viewMode by remember {
+        mutableStateOf(
+            runCatching { BrowserViewMode.valueOf(driveStore.browserViewModeName) }
+                .getOrDefault(BrowserViewMode.LIST)
+        )
+    }
+    var gridSize by remember {
+        mutableStateOf(
+            runCatching { GridSize.valueOf(driveStore.browserGridSizeName) }
+                .getOrDefault(GridSize.MEDIUM)
+        )
+    }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedVideoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedFolderNames by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    fun updateViewMode(next: BrowserViewMode) {
+        viewMode = next
+        driveStore.browserViewModeName = next.name
+    }
+
+    fun updateGridSize(next: GridSize) {
+        gridSize = next
+        driveStore.browserGridSizeName = next.name
+        if (viewMode != BrowserViewMode.GRID) updateViewMode(BrowserViewMode.GRID)
+    }
+
+    fun clearSelection() {
+        selectionMode = false
+        selectedVideoIds = emptySet()
+        selectedFolderNames = emptySet()
+    }
 
     var searchActive by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -261,7 +309,7 @@ fun LibraryScreen(
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text("KMBS Video Player TV", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                                Text("v2.1 TV • EXO 4K + VLC • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                Text("v2.2 TV • EXO 4K + VLC • Remote Ready", color = ElectricCyan.copy(alpha = 0.85f), fontSize = 10.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     },
@@ -473,17 +521,182 @@ fun LibraryScreen(
                             } ?: filteredVideos
                             LibraryFilter.VIDEOS -> filteredVideos
                         }
-                        if (activeShuffleList.isNotEmpty()) {
+                        if (activeShuffleList.isNotEmpty() && !selectionMode) {
                             Surface(
                                 color = IndigoAccent.copy(alpha = 0.18f),
                                 shape = CircleShape,
                                 modifier = Modifier
                                     .size(34.dp)
+                                    .tvFocusHighlight(CircleShape, IndigoAccent)
                                     .clip(CircleShape)
                                     .clickable { onPlayQueue(activeShuffleList, 0, true) }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle all", tint = IndigoAccent, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // Sync persisted layout prefs whenever returning to Library from Drive tab
+                    LaunchedEffect(mainTab) {
+                        viewMode = runCatching { BrowserViewMode.valueOf(driveStore.browserViewModeName) }
+                            .getOrDefault(BrowserViewMode.LIST)
+                        gridSize = runCatching { GridSize.valueOf(driveStore.browserGridSizeName) }
+                            .getOrDefault(GridSize.MEDIUM)
+                    }
+
+                    // Shared Select + Resizable List/Grid Toolbar across Videos, Folders & Opened Folders
+                    if (libFilter != LibraryFilter.AUDIO) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                        ) {
+                            FilterChip(
+                                selected = selectionMode,
+                                onClick = { if (selectionMode) clearSelection() else selectionMode = true },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (selectionMode) Icons.Rounded.Close else Icons.Rounded.Checklist,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text(if (selectionMode) "Done" else "Select", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
+                                    selectedLabelColor = ElectricCyan,
+                                    selectedLeadingIconColor = ElectricCyan
+                                ),
+                                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                            )
+                            FilterChip(
+                                selected = viewMode == BrowserViewMode.LIST,
+                                onClick = { updateViewMode(BrowserViewMode.LIST) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ViewList, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("List", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                                    selectedLabelColor = ElectricCyan,
+                                    selectedLeadingIconColor = ElectricCyan
+                                ),
+                                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                            )
+                            FilterChip(
+                                selected = viewMode == BrowserViewMode.GRID,
+                                onClick = { updateViewMode(BrowserViewMode.GRID) },
+                                leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Grid", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                                    selectedLabelColor = ElectricCyan,
+                                    selectedLeadingIconColor = ElectricCyan
+                                ),
+                                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                            )
+                            if (viewMode == BrowserViewMode.GRID) {
+                                GridSize.entries.forEach { sz ->
+                                    FilterChip(
+                                        selected = gridSize == sz,
+                                        onClick = { updateGridSize(sz) },
+                                        label = { Text(sz.label, fontSize = 11.sp, fontWeight = if (gridSize == sz) FontWeight.Bold else FontWeight.Normal) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = IndigoAccent.copy(alpha = 0.24f),
+                                            selectedLabelColor = IndigoAccent
+                                        ),
+                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp), IndigoAccent)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (selectionMode) {
+                            val selectedFolderMode = libFilter == LibraryFilter.FOLDERS && openFolderName == null
+                            val selectedCount = if (selectedFolderMode) selectedFolderNames.size else selectedVideoIds.size
+                            val currentVideosScope = if (libFilter == LibraryFilter.FOLDERS) {
+                                openFolderName?.let { fn -> folders.firstOrNull { it.name == fn }?.items }.orEmpty()
+                            } else filteredVideos
+
+                            Surface(
+                                color = SurfaceElevated,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .border(1.dp, ElectricCyan.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "$selectedCount selected",
+                                        color = ElectricCyan,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(top = 8.dp, end = 4.dp)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            if (selectedFolderMode) {
+                                                selectedFolderNames = folders.map { it.name }.toSet()
+                                            } else {
+                                                selectedVideoIds = currentVideosScope.map { it.id }.toSet()
+                                            }
+                                        },
+                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                                    ) { Text("Select All", color = TextPrimary, fontSize = 12.sp) }
+                                    TextButton(
+                                        onClick = {
+                                            selectedVideoIds = emptySet()
+                                            selectedFolderNames = emptySet()
+                                        },
+                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                                    ) { Text("Clear", color = TextSecondary, fontSize = 12.sp) }
+                                    Button(
+                                        onClick = {
+                                            val queue = if (selectedFolderMode) {
+                                                folders.filter { it.name in selectedFolderNames }.flatMap { it.items }
+                                            } else {
+                                                currentVideosScope.filter { it.id in selectedVideoIds }
+                                            }
+                                            clearSelection()
+                                            if (queue.isNotEmpty()) onPlayQueue(queue, 0, false)
+                                        },
+                                        enabled = selectedCount > 0,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF04131E)),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp), Color.White)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Play", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val queue = if (selectedFolderMode) {
+                                                folders.filter { it.name in selectedFolderNames }.flatMap { it.items }
+                                            } else {
+                                                currentVideosScope.filter { it.id in selectedVideoIds }
+                                            }
+                                            clearSelection()
+                                            if (queue.isNotEmpty()) onPlayQueue(queue, 0, true)
+                                        },
+                                        enabled = selectedCount > 0,
+                                        colors = ButtonDefaults.buttonColors(containerColor = IndigoAccent, contentColor = Color(0xFF0F1028)),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp), Color.White)
+                                    ) {
+                                        Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Shuffle", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -524,6 +737,12 @@ fun LibraryScreen(
                             CircularProgressIndicator(color = ElectricCyan)
                         }
                     } else {
+                        val activeGridCols = if (viewMode == BrowserViewMode.GRID) {
+                            GridCells.Adaptive(minSize = gridSize.minCardWidthDp.dp)
+                        } else {
+                            GridCells.Fixed(1)
+                        }
+
                         when (libFilter) {
                             LibraryFilter.VIDEOS -> {
                                 val continueItems = history.filter { it.kind != MediaKind.AUDIO && it.progressFraction in 0.02f..0.95f }.take(8)
@@ -534,25 +753,32 @@ fun LibraryScreen(
                                         message = "Tap 'Open Any File' to play MKV, AVI, MP4, MOV, FLV, WMV, TS, WebM, VOB, or RMVB files directly, or grant media access."
                                     )
                                 } else {
-                                    LazyColumn(
+                                    LazyVerticalGrid(
+                                        columns = activeGridCols,
                                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         if (continueItems.isNotEmpty() && searchQuery.isBlank()) {
-                                            item {
-                                                Text("Continue Watching", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
-                                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-                                                    items(continueItems, key = { it.uriString }) { entry ->
-                                                        ContinueCard(entry = entry, onClick = { onPlayHistory(entry) })
+                                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                                Column {
+                                                    Text("Continue Watching", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
+                                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                                                        items(continueItems, key = { it.uriString }) { entry ->
+                                                            ContinueCard(entry = entry, onClick = { onPlayHistory(entry) })
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                        item {
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
                                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                                Text("All Videos", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                                                if (filteredVideos.size > 1) {
-                                                    TextButton(onClick = { onPlayQueue(filteredVideos, 0, true) }) {
+                                                Text("All Videos (${filteredVideos.size})", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                                                if (filteredVideos.size > 1 && !selectionMode) {
+                                                    TextButton(
+                                                        onClick = { onPlayQueue(filteredVideos, 0, true) },
+                                                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp), IndigoAccent)
+                                                    ) {
                                                         Icon(Icons.Rounded.Shuffle, contentDescription = null, tint = IndigoAccent, modifier = Modifier.size(16.dp))
                                                         Spacer(Modifier.width(4.dp))
                                                         Text("Shuffle All", color = IndigoAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -560,15 +786,36 @@ fun LibraryScreen(
                                                 }
                                             }
                                         }
-                                        itemsIndexed(filteredVideos, key = { _, it -> it.id }) { idx, item ->
-                                            VideoListCard(
-                                                item = item,
-                                                progress = progressMap[item.uriString] ?: 0f,
-                                                onClick = { onPlayQueue(filteredVideos, idx, false) },
-                                                onAddToPlaylist = { playlistTargetItem = item }
-                                            )
+                                        gridItemsIndexed(filteredVideos, key = { _, it -> it.id }) { idx, item ->
+                                            val isSelected = item.id in selectedVideoIds
+                                            val onCardClick = {
+                                                if (selectionMode) {
+                                                    selectedVideoIds = if (isSelected) selectedVideoIds - item.id else selectedVideoIds + item.id
+                                                } else {
+                                                    onPlayQueue(filteredVideos, idx, false)
+                                                }
+                                            }
+                                            if (viewMode == BrowserViewMode.GRID) {
+                                                VideoGridCard(
+                                                    item = item,
+                                                    progress = progressMap[item.uriString] ?: 0f,
+                                                    gridSize = gridSize,
+                                                    selectionMode = selectionMode,
+                                                    isSelected = isSelected,
+                                                    onClick = onCardClick
+                                                )
+                                            } else {
+                                                VideoListCard(
+                                                    item = item,
+                                                    progress = progressMap[item.uriString] ?: 0f,
+                                                    selectionMode = selectionMode,
+                                                    isSelected = isSelected,
+                                                    onClick = onCardClick,
+                                                    onAddToPlaylist = { playlistTargetItem = item }
+                                                )
+                                            }
                                         }
-                                        item { SupportedFormatsFooter() }
+                                        item(span = { GridItemSpan(maxLineSpan) }) { SupportedFormatsFooter() }
                                     }
                                 }
                             }
@@ -584,31 +831,63 @@ fun LibraryScreen(
                                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            IconButton(onClick = { openFolderName = null }) {
+                                            IconButton(
+                                                onClick = { openFolderName = null; clearSelection() },
+                                                modifier = Modifier.tvFocusHighlight(CircleShape)
+                                            ) {
                                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                                             }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(openedFolder.name, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text("${openedFolder.items.size} videos • ${FormatUtils.formatSize(openedFolder.totalSizeBytes)}", color = TextSecondary, fontSize = 11.sp)
+                                                Text("${openedFolder.items.size} videos • ${FormatUtils.formatSize(openedFolder.totalSizeBytes)}", color = ElectricCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                             }
-                                            IconButton(onClick = { onPlayQueue(openedFolder.items, 0, true) }) {
+                                            IconButton(
+                                                onClick = { onPlayQueue(openedFolder.items, 0, true) },
+                                                modifier = Modifier.tvFocusHighlight(CircleShape, IndigoAccent)
+                                            ) {
                                                 Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle folder", tint = IndigoAccent)
                                             }
-                                            IconButton(onClick = { onPlayQueue(openedFolder.items, 0, false) }) {
+                                            IconButton(
+                                                onClick = { onPlayQueue(openedFolder.items, 0, false) },
+                                                modifier = Modifier.tvFocusHighlight(CircleShape)
+                                            ) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Play folder", tint = ElectricCyan)
                                             }
                                         }
-                                        LazyColumn(
+                                        LazyVerticalGrid(
+                                            columns = activeGridCols,
                                             contentPadding = PaddingValues(16.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            itemsIndexed(openedFolder.items, key = { _, it -> it.id }) { idx, item ->
-                                                VideoListCard(
-                                                    item = item,
-                                                    progress = progressMap[item.uriString] ?: 0f,
-                                                    onClick = { onPlayQueue(openedFolder.items, idx, false) },
-                                                    onAddToPlaylist = { playlistTargetItem = item }
-                                                )
+                                            gridItemsIndexed(openedFolder.items, key = { _, it -> it.id }) { idx, item ->
+                                                val isSelected = item.id in selectedVideoIds
+                                                val onCardClick = {
+                                                    if (selectionMode) {
+                                                        selectedVideoIds = if (isSelected) selectedVideoIds - item.id else selectedVideoIds + item.id
+                                                    } else {
+                                                        onPlayQueue(openedFolder.items, idx, false)
+                                                    }
+                                                }
+                                                if (viewMode == BrowserViewMode.GRID) {
+                                                    VideoGridCard(
+                                                        item = item,
+                                                        progress = progressMap[item.uriString] ?: 0f,
+                                                        gridSize = gridSize,
+                                                        selectionMode = selectionMode,
+                                                        isSelected = isSelected,
+                                                        onClick = onCardClick
+                                                    )
+                                                } else {
+                                                    VideoListCard(
+                                                        item = item,
+                                                        progress = progressMap[item.uriString] ?: 0f,
+                                                        selectionMode = selectionMode,
+                                                        isSelected = isSelected,
+                                                        onClick = onCardClick,
+                                                        onAddToPlaylist = { playlistTargetItem = item }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -619,44 +898,81 @@ fun LibraryScreen(
                                         message = "Grant media access to browse your videos neatly grouped by folder."
                                     )
                                 } else {
-                                    LazyColumn(
+                                    LazyVerticalGrid(
+                                        columns = activeGridCols,
                                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        items(folders, key = { it.name }) { folder ->
-                                            Surface(
-                                                color = SurfaceDark,
-                                                shape = RoundedCornerShape(14.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .clickable { openFolderName = folder.name }
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
+                                        gridItems(folders, key = { it.name }) { folder ->
+                                            val isSelected = folder.name in selectedFolderNames
+                                            val onCardClick = {
+                                                if (selectionMode) {
+                                                    selectedFolderNames = if (isSelected) selectedFolderNames - folder.name else selectedFolderNames + folder.name
+                                                } else {
+                                                    clearSelection()
+                                                    openFolderName = folder.name
+                                                }
+                                            }
+                                            if (viewMode == BrowserViewMode.GRID) {
+                                                FolderGridCard(
+                                                    folder = folder,
+                                                    gridSize = gridSize,
+                                                    selectionMode = selectionMode,
+                                                    isSelected = isSelected,
+                                                    onClick = onCardClick
+                                                )
+                                            } else {
+                                                Surface(
+                                                    color = if (isSelected) ElectricCyan.copy(alpha = 0.14f) else SurfaceDark,
+                                                    shape = RoundedCornerShape(14.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .then(if (isSelected) Modifier.border(1.5.dp, ElectricCyan, RoundedCornerShape(14.dp)) else Modifier)
+                                                        .tvFocusHighlight(RoundedCornerShape(14.dp))
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .clickable(onClick = onCardClick)
                                                 ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(46.dp)
-                                                            .clip(RoundedCornerShape(12.dp))
-                                                            .background(ElectricCyan.copy(alpha = 0.14f)),
-                                                        contentAlignment = Alignment.Center
+                                                    Row(
+                                                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(26.dp))
-                                                    }
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(folder.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        val meta = buildList {
-                                                            add("${folder.items.size} video${if (folder.items.size == 1) "" else "s"}")
-                                                            if (folder.totalDurationMs > 0L) add(FormatUtils.formatDuration(folder.totalDurationMs))
-                                                            FormatUtils.formatSize(folder.totalSizeBytes).takeIf { it.isNotBlank() }?.let { add(it) }
-                                                        }.joinToString(" • ")
-                                                        Text(meta, color = TextSecondary, fontSize = 11.sp)
-                                                    }
-                                                    IconButton(onClick = { onPlayQueue(folder.items, 0, true) }) {
-                                                        Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle folder", tint = IndigoAccent, modifier = Modifier.size(20.dp))
+                                                        if (selectionMode) {
+                                                            Icon(
+                                                                imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                                                contentDescription = null,
+                                                                tint = if (isSelected) ElectricCyan else TextSecondary,
+                                                                modifier = Modifier.size(22.dp)
+                                                            )
+                                                            Spacer(Modifier.width(8.dp))
+                                                        }
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(46.dp)
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                                .background(ElectricCyan.copy(alpha = 0.14f)),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(26.dp))
+                                                        }
+                                                        Spacer(Modifier.width(12.dp))
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(folder.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                            val meta = buildList {
+                                                                add("${folder.items.size} video${if (folder.items.size == 1) "" else "s"}")
+                                                                if (folder.totalDurationMs > 0L) add(FormatUtils.formatDuration(folder.totalDurationMs))
+                                                                FormatUtils.formatSize(folder.totalSizeBytes).takeIf { it.isNotBlank() }?.let { add(it) }
+                                                            }.joinToString(" • ")
+                                                            Text(meta, color = TextSecondary, fontSize = 11.sp)
+                                                        }
+                                                        if (!selectionMode) {
+                                                            IconButton(
+                                                                onClick = { onPlayQueue(folder.items, 0, true) },
+                                                                modifier = Modifier.tvFocusHighlight(CircleShape, IndigoAccent)
+                                                            ) {
+                                                                Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle folder", tint = IndigoAccent, modifier = Modifier.size(20.dp))
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -873,6 +1189,8 @@ private fun QuickActionCard(
 private fun VideoListCard(
     item: MediaItem,
     progress: Float,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onAddToPlaylist: () -> Unit
 ) {
@@ -890,10 +1208,11 @@ private fun VideoListCard(
     }
 
     Surface(
-        color = SurfaceDark,
+        color = if (isSelected) ElectricCyan.copy(alpha = 0.14f) else SurfaceDark,
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (isSelected) Modifier.border(1.5.dp, ElectricCyan, RoundedCornerShape(14.dp)) else Modifier)
             .tvFocusHighlight(RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
@@ -902,6 +1221,15 @@ private fun VideoListCard(
             modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (selectionMode) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                    contentDescription = null,
+                    tint = if (isSelected) ElectricCyan else TextSecondary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Box(
                 modifier = Modifier
                     .width(108.dp)
@@ -956,8 +1284,222 @@ private fun VideoListCard(
                     Text(item.folderName, color = TextSecondary.copy(alpha = 0.8f), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            IconButton(onClick = onAddToPlaylist, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Add to playlist", tint = TextSecondary, modifier = Modifier.size(20.dp))
+            if (!selectionMode) {
+                IconButton(onClick = onAddToPlaylist, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Add to playlist", tint = TextSecondary, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoGridCard(
+    item: MediaItem,
+    progress: Float,
+    gridSize: GridSize,
+    selectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    var thumb by remember(item.uriString) { mutableStateOf(thumbnailCache.get(item.uriString)) }
+
+    LaunchedEffect(item.uriString) {
+        if (thumb == null) {
+            val loaded = MediaScanner.loadVideoThumbnail(context, Uri.parse(item.uriString))
+            if (loaded != null) {
+                thumbnailCache.put(item.uriString, loaded)
+                thumb = loaded
+            }
+        }
+    }
+
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        color = if (isSelected) ElectricCyan.copy(alpha = 0.14f) else SurfaceDark,
+        shape = shape,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (isSelected) Modifier.border(2.dp, ElectricCyan, shape) else Modifier)
+            .tvFocusHighlight(shape)
+            .clip(shape)
+            .clickable(onClick = onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(SurfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumb != null) {
+                    Image(
+                        bitmap = thumb!!.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = ElectricCyan.copy(alpha = 0.7f),
+                        modifier = Modifier.size(
+                            when (gridSize) {
+                                GridSize.SMALL -> 32.dp
+                                GridSize.MEDIUM -> 44.dp
+                                GridSize.LARGE -> 58.dp
+                            }
+                        )
+                    )
+                }
+                if (selectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                            contentDescription = null,
+                            tint = if (isSelected) ElectricCyan else Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                if (item.durationMs > 0L) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.78f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(FormatUtils.formatDuration(item.durationMs), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (progress > 0.02f) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = ElectricCyan,
+                        trackColor = Color.Black.copy(alpha = 0.45f),
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    text = item.title,
+                    color = TextPrimary,
+                    fontSize = when (gridSize) {
+                        GridSize.SMALL -> 11.sp
+                        GridSize.MEDIUM -> 12.sp
+                        GridSize.LARGE -> 13.sp
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FormatPill(text = item.formatBadge, color = ElectricCyan)
+                    item.resolutionLabel?.let { FormatPill(text = it, color = IndigoAccent) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderGridCard(
+    folder: MediaFolder,
+    gridSize: GridSize,
+    selectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        color = if (isSelected) ElectricCyan.copy(alpha = 0.14f) else SurfaceDark,
+        shape = shape,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (isSelected) Modifier.border(2.dp, ElectricCyan, shape) else Modifier)
+            .tvFocusHighlight(shape)
+            .clip(shape)
+            .clickable(onClick = onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(ElectricCyan.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Folder,
+                    contentDescription = null,
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(
+                        when (gridSize) {
+                            GridSize.SMALL -> 38.dp
+                            GridSize.MEDIUM -> 52.dp
+                            GridSize.LARGE -> 68.dp
+                        }
+                    )
+                )
+                if (selectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                            contentDescription = null,
+                            tint = if (isSelected) ElectricCyan else Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text("${folder.items.size} videos", color = ElectricCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    text = folder.name,
+                    color = TextPrimary,
+                    fontSize = when (gridSize) {
+                        GridSize.SMALL -> 11.sp
+                        GridSize.MEDIUM -> 12.sp
+                        GridSize.LARGE -> 13.sp
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val sizeLabel = FormatUtils.formatSize(folder.totalSizeBytes)
+                if (sizeLabel.isNotBlank()) {
+                    Text(sizeLabel, color = TextSecondary, fontSize = 10.sp)
+                }
             }
         }
     }

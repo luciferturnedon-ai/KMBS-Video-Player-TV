@@ -1,5 +1,6 @@
 package com.omniplay.player.ui.library
 
+import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.foundation.background
@@ -8,9 +9,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,15 +23,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -69,6 +78,8 @@ import androidx.compose.ui.unit.sp
 import com.omniplay.player.data.NetworkBrowser
 import com.omniplay.player.data.NetworkServerStore
 import com.omniplay.player.data.RemoteEntry
+import com.omniplay.player.model.BrowserViewMode
+import com.omniplay.player.model.GridSize
 import com.omniplay.player.model.MediaItem
 import com.omniplay.player.model.NetworkServer
 import com.omniplay.player.playback.PlayerEngine
@@ -81,11 +92,13 @@ import com.omniplay.player.ui.theme.SurfaceDark
 import com.omniplay.player.ui.theme.SurfaceElevated
 import com.omniplay.player.ui.theme.TextPrimary
 import com.omniplay.player.ui.theme.TextSecondary
+import com.omniplay.player.ui.theme.tvFocusHighlight
 import kotlinx.coroutines.launch
 import org.videolan.libvlc.MediaDiscoverer
 import org.videolan.libvlc.interfaces.IMedia
 import java.util.UUID
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NetworkTab(
     serverStore: NetworkServerStore,
@@ -173,6 +186,28 @@ fun NetworkTab(
     val playableRemote = remember(browsedEntries) {
         browsedEntries.filterNot { it.isDirectory }.map { it.toMediaItem("NET") }
     }
+    val layoutPrefs = remember(context) { context.getSharedPreferences("omniplay_gdrive", Context.MODE_PRIVATE) }
+    var viewMode by remember {
+        mutableStateOf(
+            runCatching { BrowserViewMode.valueOf(layoutPrefs.getString("browser_view_mode", "LIST") ?: "LIST") }
+                .getOrDefault(BrowserViewMode.LIST)
+        )
+    }
+    var gridSize by remember {
+        mutableStateOf(
+            runCatching { GridSize.valueOf(layoutPrefs.getString("browser_grid_size", "MEDIUM") ?: "MEDIUM") }
+                .getOrDefault(GridSize.MEDIUM)
+        )
+    }
+    fun updateViewMode(next: BrowserViewMode) {
+        viewMode = next
+        layoutPrefs.edit().putString("browser_view_mode", next.name).apply()
+    }
+    fun updateGridSize(next: GridSize) {
+        gridSize = next
+        layoutPrefs.edit().putString("browser_grid_size", next.name).apply()
+        if (viewMode != BrowserViewMode.GRID) updateViewMode(BrowserViewMode.GRID)
+    }
 
     if (browsingStack.isNotEmpty()) {
         val current = browsingStack.last()
@@ -184,23 +219,65 @@ fun NetworkTab(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = {
-                    val popped = browsingStack.dropLast(1)
-                    browsingStack = popped
-                    if (popped.isNotEmpty()) openRemoteDir(popped.last(), pushStack = false)
-                }) {
+                IconButton(
+                    onClick = {
+                        val popped = browsingStack.dropLast(1)
+                        browsingStack = popped
+                        if (popped.isNotEmpty()) openRemoteDir(popped.last(), pushStack = false)
+                    },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(current.title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(current.uriString, color = TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${browsedEntries.size} items • ${current.uriString}", color = ElectricCyan, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (playableRemote.isNotEmpty()) {
-                    IconButton(onClick = { onPlayQueue(playableRemote, 0, true) }) {
+                    IconButton(
+                        onClick = { onPlayQueue(playableRemote, 0, true) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp), IndigoAccent)
+                    ) {
                         Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle", tint = IndigoAccent)
                     }
-                    IconButton(onClick = { onPlayQueue(playableRemote, 0, false) }) {
+                    IconButton(
+                        onClick = { onPlayQueue(playableRemote, 0, false) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
+                    ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Play all", tint = ElectricCyan)
+                    }
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                FilterChip(
+                    selected = viewMode == BrowserViewMode.LIST,
+                    onClick = { updateViewMode(BrowserViewMode.LIST) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ViewList, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("List", fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ElectricCyan.copy(alpha = 0.2f), selectedLabelColor = ElectricCyan, selectedLeadingIconColor = ElectricCyan),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                )
+                FilterChip(
+                    selected = viewMode == BrowserViewMode.GRID,
+                    onClick = { updateViewMode(BrowserViewMode.GRID) },
+                    leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Grid", fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ElectricCyan.copy(alpha = 0.2f), selectedLabelColor = ElectricCyan, selectedLeadingIconColor = ElectricCyan),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                )
+                if (viewMode == BrowserViewMode.GRID) {
+                    GridSize.entries.forEach { sz ->
+                        FilterChip(
+                            selected = gridSize == sz,
+                            onClick = { updateGridSize(sz) },
+                            label = { Text(sz.label, fontSize = 11.sp, fontWeight = if (gridSize == sz) FontWeight.Bold else FontWeight.Normal) },
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = IndigoAccent.copy(alpha = 0.24f), selectedLabelColor = IndigoAccent),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp), IndigoAccent)
+                        )
                     }
                 }
             }
@@ -217,34 +294,70 @@ fun NetworkTab(
                     Text("No files or folders found at this location.", color = TextSecondary, fontSize = 13.sp)
                 }
             } else {
-                LazyColumn(
+                val cols = if (viewMode == BrowserViewMode.GRID) GridCells.Adaptive(minSize = gridSize.minCardWidthDp.dp) else GridCells.Fixed(1)
+                LazyVerticalGrid(
+                    columns = cols,
                     contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(browsedEntries, key = { it.uriString }) { entry ->
-                        Surface(
-                            color = SurfaceDark,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    if (entry.isDirectory) openRemoteDir(entry)
-                                    else {
-                                        val idx = playableRemote.indexOfFirst { it.uriString == entry.uriString }.coerceAtLeast(0)
-                                        onPlayQueue(playableRemote, idx, false)
+                    gridItems(browsedEntries, key = { it.uriString }) { entry ->
+                        val onEntryClick = {
+                            if (entry.isDirectory) openRemoteDir(entry)
+                            else {
+                                val idx = playableRemote.indexOfFirst { it.uriString == entry.uriString }.coerceAtLeast(0)
+                                onPlayQueue(playableRemote, idx, false)
+                            }
+                        }
+                        if (viewMode == BrowserViewMode.GRID) {
+                            val shape = RoundedCornerShape(14.dp)
+                            Surface(
+                                color = SurfaceDark,
+                                shape = shape,
+                                modifier = Modifier.fillMaxWidth().tvFocusHighlight(shape).clip(shape).clickable(onClick = onEntryClick)
+                            ) {
+                                Column {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(16f / 9f)
+                                            .background(if (entry.isDirectory) IndigoAccent.copy(alpha = 0.14f) else SurfaceElevated),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Movie,
+                                            contentDescription = null,
+                                            tint = if (entry.isDirectory) IndigoAccent else ElectricCyan,
+                                            modifier = Modifier.size(when (gridSize) { GridSize.SMALL -> 32.dp; GridSize.MEDIUM -> 46.dp; GridSize.LARGE -> 60.dp })
+                                        )
                                     }
+                                    Text(
+                                        text = entry.title,
+                                        color = TextPrimary,
+                                        fontSize = when (gridSize) { GridSize.SMALL -> 11.sp; GridSize.MEDIUM -> 12.sp; GridSize.LARGE -> 13.sp },
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                    )
                                 }
-                        ) {
-                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Movie,
-                                    contentDescription = null,
-                                    tint = if (entry.isDirectory) IndigoAccent else ElectricCyan,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Text(entry.title, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        } else {
+                            Surface(
+                                color = SurfaceDark,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)).clickable(onClick = onEntryClick)
+                            ) {
+                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Movie,
+                                        contentDescription = null,
+                                        tint = if (entry.isDirectory) IndigoAccent else ElectricCyan,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(entry.title, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }

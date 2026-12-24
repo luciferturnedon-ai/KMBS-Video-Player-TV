@@ -421,6 +421,7 @@ object PlayerEngine {
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         val pct = exo.bufferedPercentage.coerceIn(0, 100)
+                        if (pct > 0) cancelOpenWatchdog()
                         _state.update { it.copy(isBuffering = true, bufferingPercent = pct, errorMessage = null) }
                         scheduleExoProgressPolling()
                     }
@@ -515,7 +516,7 @@ object PlayerEngine {
                     val hasAnySupportedVideo = videoGroups.any { group ->
                         (0 until group.length).any { idx ->
                             group.getTrackSupport(idx) == C.FORMAT_HANDLED ||
-                                group.getTrackSupport(idx) == C.FORMAT_EXCEEDS_CAPABILITIES // still let MediaCodec try unless blank watchdog triggers
+                                group.getTrackSupport(idx) == C.FORMAT_EXCEEDS_CAPABILITIES
                         }
                     }
                     val allStrictlyUnsupported = videoGroups.all { group ->
@@ -527,7 +528,11 @@ object PlayerEngine {
                     if (!hasAnySupportedVideo || allStrictlyUnsupported) {
                         cancelExoFirstFrameWatchdog()
                         cancelOpenWatchdog()
-                        tryAutoDecoderFallback("Unsupported video codec on TV hardware — switching to VLC…")
+                        _state.update {
+                            it.copy(
+                                statusNotice = "Video codec may be unsupported by EXO 4K — switch decoder manually if needed."
+                            )
+                        }
                     }
                 }
             }
@@ -543,15 +548,12 @@ object PlayerEngine {
                 cancelExoFirstFrameWatchdog()
                 stopExoProgressPolling()
                 val shortReason = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
-                if (tryAutoDecoderFallback("EXO fallback ($shortReason) — trying VLC…")) {
-                    return
-                }
                 _state.update {
                     it.copy(
                         isPlaying = false,
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "Playback failed (${error.localizedMessage ?: shortReason}). Try switching decoder or Next."
+                        errorMessage = "EXO 4K could not play this file (${error.localizedMessage ?: shortReason}). Choose a decoder engine manually below or tap Retry / Next."
                     )
                 }
             }
@@ -636,11 +638,15 @@ object PlayerEngine {
                 !_state.value.audioOnlyMode &&
                 _state.value.errorMessage == null
             ) {
-                tryAutoDecoderFallback("No video frame from TV codec — switching to VLC HW+…")
+                _state.update {
+                    it.copy(
+                        statusNotice = "Still buffering video frame on ${_state.value.decoderMode.label} — tap decoder pill to switch manually."
+                    )
+                }
             }
         }
         exoFirstFrameWatchdog = r
-        mainHandler.postDelayed(r, 5_500L)
+        mainHandler.postDelayed(r, 12_000L)
     }
 
     private fun refreshExoTracks(exo: ExoPlayer, tracksOverride: Tracks? = null) {
@@ -967,20 +973,17 @@ object PlayerEngine {
         cancelOpenWatchdog()
         val r = Runnable {
             if (loadGeneration.get() == gen && !_state.value.isPlaying && _state.value.errorMessage == null) {
-                if (tryAutoDecoderFallback("Stream stalled — switching decoder engine…")) {
-                    return@Runnable
-                }
                 _state.update {
                     it.copy(
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "Timed out loading this Google Drive / 4K video on TV. Check Drive access, try Retry, or skip to Next."
+                        errorMessage = "Timed out loading on ${_state.value.decoderMode.label}. Tap Retry, Next, or switch decoder engine manually."
                     )
                 }
             }
         }
         openWatchdogRunnable = r
-        mainHandler.postDelayed(r, 28_000L)
+        mainHandler.postDelayed(r, 60_000L)
     }
 
     private fun releaseVlcMediaObjects(media: Media?, afd: AssetFileDescriptor?, pfd: ParcelFileDescriptor?) {
@@ -1086,14 +1089,8 @@ object PlayerEngine {
             exoExternalSubs.clear()
         }
 
-        // Choose engine cleanly: exotic formats/protocols go directly to LibVLC; MP4/MKV/Drive/4K start on ExoPlayer!
-        val activeMode = when {
-            forcedMode != null -> forcedMode
-            resetFallbackHistory && _state.value.activeCastName != null -> DecoderMode.HW_PLUS
-            resetFallbackHistory && shouldPreferVlc(item) -> DecoderMode.HW_PLUS
-            resetFallbackHistory && _state.value.decoderMode == DecoderMode.EXO -> DecoderMode.EXO
-            else -> _state.value.decoderMode
-        }
+        // Strictly honor the user's selected decoder engine — never switch automatically during playback or buffering!
+        val activeMode = forcedMode ?: _state.value.decoderMode
         synchronized(triedFallbackModes) { triedFallbackModes.add(activeMode) }
 
         val initialPos = resumeOverrideMs ?: 0L
@@ -2142,13 +2139,12 @@ object PlayerEngine {
             MediaPlayer.Event.ESSelected -> refreshTracks()
             MediaPlayer.Event.EncounteredError -> {
                 mainHandler.post { cancelOpenWatchdog() }
-                if (tryAutoDecoderFallback()) return
                 _state.update {
                     it.copy(
                         isPlaying = false,
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "Could not play this video with EXO 4K or VLC decoders. Check Drive access or skip to Next."
+                        errorMessage = "${_state.value.decoderMode.label} could not play this video. Choose another decoder engine manually below or tap Retry / Next."
                     )
                 }
             }

@@ -165,7 +165,7 @@ private enum class HudMode {
     NONE, BRIGHTNESS, VOLUME, SEEK, ZOOM, DOUBLE_TAP_BACK, DOUBLE_TAP_FORWARD
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun PlayerScreen(
     isInPipMode: Boolean,
@@ -773,27 +773,27 @@ fun PlayerScreen(
                     Spacer(Modifier.height(12.dp))
                     Text(state.errorMessage ?: "", color = TextPrimary, fontSize = 14.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (state.decoderMode != DecoderMode.EXO) {
-                            Surface(
-                                color = ElectricCyan,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .tvFocusHighlight(RoundedCornerShape(10.dp), Color.White)
-                                    .clickable { PlayerEngine.setDecoderMode(context, DecoderMode.EXO) }
-                            ) {
-                                Text("Try EXO 4K", color = Color(0xFF04131E), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
-                            }
-                        }
-                        if (state.decoderMode != DecoderMode.SW) {
-                            Surface(
-                                color = SurfaceElevated,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .tvFocusHighlight(RoundedCornerShape(10.dp))
-                                    .clickable { PlayerEngine.setDecoderMode(context, DecoderMode.SW) }
-                            ) {
-                                Text("Try VLC SW", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DecoderMode.entries.forEach { mode ->
+                            if (state.decoderMode != mode) {
+                                Surface(
+                                    color = if (mode == DecoderMode.EXO) ElectricCyan else SurfaceElevated,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .tvFocusHighlight(RoundedCornerShape(10.dp), Color.White)
+                                        .clickable { PlayerEngine.setDecoderMode(context, mode) }
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        color = if (mode == DecoderMode.EXO) Color(0xFF04131E) else TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    )
+                                }
                             }
                         }
                         Surface(
@@ -803,7 +803,7 @@ fun PlayerScreen(
                                 .tvFocusHighlight(RoundedCornerShape(10.dp))
                                 .clickable { PlayerEngine.reloadCurrent(context) }
                         ) {
-                            Text("Retry", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                            Text("Retry", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
                         }
                         if (state.queue.size > 1) {
                             Surface(
@@ -813,7 +813,7 @@ fun PlayerScreen(
                                     .tvFocusHighlight(RoundedCornerShape(10.dp), Color.White)
                                     .clickable { PlayerEngine.playNext(context) }
                             ) {
-                                Text("Next", color = Color(0xFF0F1028), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                                Text("Next", color = Color(0xFF0F1028), fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
                             }
                         }
                     }

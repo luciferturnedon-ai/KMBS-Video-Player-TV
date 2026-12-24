@@ -110,8 +110,20 @@ data class DriveItem(
     val name: String,
     val mimeType: String,
     val sizeBytes: Long = 0L,
-    val isFolder: Boolean = mimeType == "application/vnd.google-apps.folder"
+    val isFolder: Boolean = mimeType == "application/vnd.google-apps.folder",
+    val thumbnailUrl: String? = null
 )
+
+enum class BrowserViewMode {
+    LIST,
+    GRID
+}
+
+enum class GridSize(val label: String, val minCardWidthDp: Int, val thumbRequestPx: Int) {
+    SMALL("Small", 148, 320),
+    MEDIUM("Med", 220, 480),
+    LARGE("Large", 320, 640)
+}
 
 data class DriveSavedLink(
     val id: String,
