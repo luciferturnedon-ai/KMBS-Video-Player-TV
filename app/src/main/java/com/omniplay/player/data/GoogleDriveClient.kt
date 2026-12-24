@@ -50,9 +50,9 @@ object GoogleDriveClient {
     fun buildStreamUrl(fileId: String, accessToken: String = "", apiKey: String = ""): String {
         return when {
             accessToken.isNotBlank() ->
-                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true"
+                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
             apiKey.isNotBlank() ->
-                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true&key=${URLEncoder.encode(apiKey, "UTF-8")}"
+                "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true&acknowledgeAbuse=true&key=${URLEncoder.encode(apiKey, "UTF-8")}"
             else ->
                 "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
         }

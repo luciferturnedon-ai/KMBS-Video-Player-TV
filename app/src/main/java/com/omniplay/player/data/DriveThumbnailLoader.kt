@@ -16,7 +16,7 @@ import java.net.URL
  */
 object DriveThumbnailLoader {
     private const val MAX_CACHE_BYTES = 24 * 1024 * 1024 // 24 MB cap for Android TV RAM safety
-    private val fetchSemaphore = Semaphore(4)
+    private val fetchSemaphore = Semaphore(2)
 
     private val cache = object : LruCache<String, Bitmap>(MAX_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount

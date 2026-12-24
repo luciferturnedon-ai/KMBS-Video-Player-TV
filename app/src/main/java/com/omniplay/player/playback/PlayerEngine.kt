@@ -31,7 +31,8 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -42,8 +43,13 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import java.io.IOException
 import com.omniplay.player.data.EqualizerStore
 import com.omniplay.player.data.PlaybackHistoryStore
 import com.omniplay.player.model.AspectMode
@@ -156,6 +162,20 @@ object PlayerEngine {
     private var exoHasRenderedFirstFrame = false
     private var exoHasVideoTrack = false
     private var exoFirstFrameWatchdog: Runnable? = null
+    private var exoRetryCount = 0
+    private var exoRetriedFromZero = false
+    private var exoRetryRunnable: Runnable? = null
+    private val sharedOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .build()
+    }
     @Volatile
     private var exoAudioDelayUs: Long = 0L
     @Volatile
@@ -391,14 +411,14 @@ object PlayerEngine {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
+                /* minBufferMs = */ 12_000,
+                /* maxBufferMs = */ 35_000,
                 /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 3_500
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
             )
-            .setTargetBufferBytes(48 * 1024 * 1024)
+            .setTargetBufferBytes(28 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(10_000, false)
+            .setBackBuffer(8_000, false)
             .build()
 
         val exo = ExoPlayer.Builder(ctx, renderersFactory)
@@ -547,13 +567,59 @@ object PlayerEngine {
                 cancelOpenWatchdog()
                 cancelExoFirstFrameWatchdog()
                 stopExoProgressPolling()
-                val shortReason = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
+
+                val curItem = _state.value.currentItem
+                val cause = error.cause
+                val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val causeDetail = describeExoError(error)
+                val gen = loadGeneration.get()
+
+                // Auto-recover HTTP 416 (Range Not Satisfiable when resuming) once from 0 on the SAME EXO 4K engine
+                if (httpCode == 416 && curItem != null && !exoRetriedFromZero) {
+                    exoRetriedFromZero = true
+                    pendingResumeMs = 0L
+                    _state.update { it.copy(isBuffering = true, statusNotice = "Refreshing Google Drive stream from start…", errorMessage = null) }
+                    mainHandler.post {
+                        if (loadGeneration.get() == gen) playWithExoOnMain(appContext ?: return@post, curItem, gen, forceFromStart = true)
+                    }
+                    return
+                }
+
+                // Auto-retry transient Google Drive rate limits / socket drops up to 2 times on the SAME EXO 4K engine (never switches engines!)
+                val isTransientDriveError = httpCode == 429 || httpCode == 408 ||
+                    (httpCode != null && httpCode in 500..504) ||
+                    (httpCode == 403 && causeDetail.contains("rate", ignoreCase = true)) ||
+                    (cause is IOException && httpCode == null)
+                if (isTransientDriveError && curItem != null && exoRetryCount < 2) {
+                    exoRetryCount++
+                    val attempt = exoRetryCount
+                    val delayMs = attempt * 2_000L
+                    val resumeAt = _positionMs.value.takeIf { it > 2_000L }
+                    _state.update {
+                        it.copy(
+                            isBuffering = true,
+                            statusNotice = "Google Drive busy ($causeDetail) — retrying $attempt/2…",
+                            errorMessage = null
+                        )
+                    }
+                    cancelExoRetry()
+                    val r = Runnable {
+                        if (loadGeneration.get() == gen && _state.value.usesExoPlayer) {
+                            if (resumeAt != null) pendingResumeMs = resumeAt
+                            playWithExoOnMain(appContext ?: return@Runnable, curItem, gen)
+                        }
+                    }
+                    exoRetryRunnable = r
+                    mainHandler.postDelayed(r, delayMs)
+                    return
+                }
+
                 _state.update {
                     it.copy(
                         isPlaying = false,
                         isBuffering = false,
                         statusNotice = null,
-                        errorMessage = "EXO 4K could not play this file (${error.localizedMessage ?: shortReason}). Choose a decoder engine manually below or tap Retry / Next."
+                        errorMessage = "EXO 4K could not play this file ($causeDetail). Tap Retry, Next, or switch decoder engine manually below."
                     )
                 }
             }
@@ -626,6 +692,31 @@ object PlayerEngine {
     private fun cancelExoFirstFrameWatchdog() {
         exoFirstFrameWatchdog?.let { mainHandler.removeCallbacks(it) }
         exoFirstFrameWatchdog = null
+    }
+
+    private fun cancelExoRetry() {
+        exoRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        exoRetryRunnable = null
+    }
+
+    private fun describeExoError(error: PlaybackException): String {
+        val cause = error.cause
+        if (cause is HttpDataSource.InvalidResponseCodeException) {
+            val code = cause.responseCode
+            val hint = when (code) {
+                401 -> "Token expired — update OAuth token"
+                403 -> "Forbidden / Google Drive rate limit or download quota"
+                404 -> "File not found or no access"
+                416 -> "Invalid byte range on resume"
+                429 -> "Too many requests — Google Drive throttled"
+                in 500..504 -> "Google Drive server busy"
+                else -> cause.responseMessage ?: "HTTP error"
+            }
+            return "HTTP $code: $hint"
+        }
+        val shortCode = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
+        val detail = cause?.message?.takeIf { it.isNotBlank() }
+        return if (detail != null) "$shortCode — $detail" else shortCode
     }
 
     private fun startExoFirstFrameWatchdog(gen: Long) {
@@ -1082,6 +1173,9 @@ object PlayerEngine {
         forcedMode: DecoderMode? = null
     ) {
         val gen = loadGeneration.incrementAndGet()
+        mainHandler.post { cancelExoRetry() }
+        exoRetryCount = 0
+        exoRetriedFromZero = false
 
         if (resetFallbackHistory || lastFallbackItemId != item.id) {
             lastFallbackItemId = item.id
@@ -1159,9 +1253,15 @@ object PlayerEngine {
         return headers
     }
 
-    private fun playWithExoOnMain(context: Context, item: MediaItem, gen: Long) {
+    private fun playWithExoOnMain(context: Context, item: MediaItem, gen: Long, forceFromStart: Boolean = false) {
         if (loadGeneration.get() != gen) return
         val exo = ensureExoPlayerOnMain(context)
+
+        // Cleanly stop & clear the previous stream so its HTTP/2 socket is released before opening the next Drive video
+        runCatching {
+            exo.stop()
+            exo.clearMediaItems()
+        }
 
         exoTrackSelector?.let { selector ->
             selector.parameters = selector.buildUponParameters()
@@ -1171,16 +1271,30 @@ object PlayerEngine {
         }
 
         val httpHeaders = extractHttpHeaders(item)
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("KMBSVideoPlayerTV/2.0")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(25_000)
+        val okHttpFactory = OkHttpDataSource.Factory(sharedOkHttpClient)
+            .setUserAgent("Mozilla/5.0 (Linux; Android 12; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .apply {
                 if (httpHeaders.isNotEmpty()) setDefaultRequestProperties(httpHeaders)
             }
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val dataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
+        val driveLoadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(5) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val ex = loadErrorInfo.exception
+                if (ex is HttpDataSource.InvalidResponseCodeException) {
+                    val code = ex.responseCode
+                    if (code == 429 || code == 408 || code in 500..504) {
+                        return (loadErrorInfo.errorCount * 1500L).coerceAtMost(6000L)
+                    }
+                    // Fail fast on permanent HTTP errors (401/403/404/416) so onPlayerError shows the real reason or retries from 0
+                    if (code == 401 || code == 403 || code == 404 || code == 416) {
+                        return C.TIME_UNSET
+                    }
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(driveLoadErrorPolicy)
 
         val uri = Uri.parse(item.uriString)
         val builder = Media3Item.Builder().setUri(uri)
@@ -1188,10 +1302,22 @@ object PlayerEngine {
             builder.setSubtitleConfigurations(exoExternalSubs)
         }
         val mimeHint = when (item.extension.lowercase()) {
+            "mkv", "mka" -> MimeTypes.VIDEO_MATROSKA
+            "mp4", "m4v" -> MimeTypes.VIDEO_MP4
+            "mov" -> MimeTypes.VIDEO_MP4
+            "webm" -> MimeTypes.VIDEO_WEBM
+            "ts", "m2ts", "mts" -> MimeTypes.VIDEO_MP2T
+            "avi" -> MimeTypes.VIDEO_AVI
             "m3u8" -> MimeTypes.APPLICATION_M3U8
             "mpd" -> MimeTypes.APPLICATION_MPD
             "ism", "isml" -> MimeTypes.APPLICATION_SS
-            else -> null
+            "mp3" -> MimeTypes.AUDIO_MPEG
+            "flac" -> MimeTypes.AUDIO_FLAC
+            "aac" -> MimeTypes.AUDIO_AAC
+            "opus" -> MimeTypes.AUDIO_OPUS
+            "ogg" -> MimeTypes.AUDIO_OGG
+            "wav" -> MimeTypes.AUDIO_WAV
+            else -> item.mimeType?.takeIf { it.startsWith("video/") || it.startsWith("audio/") }
         }
         if (mimeHint != null) builder.setMimeType(mimeHint)
 
@@ -1201,7 +1327,7 @@ object PlayerEngine {
             applyExoAspectInternal(view, _state.value)
         }
 
-        val validResume = pendingResumeMs > 2_000L &&
+        val validResume = !forceFromStart && pendingResumeMs > 2_000L &&
             (item.durationMs <= 0L || pendingResumeMs < item.durationMs - 5_000L)
         exo.setMediaSource(mediaSource, /* startPositionMs = */ if (validResume) pendingResumeMs else C.TIME_UNSET)
         if (validResume) {
@@ -1421,6 +1547,7 @@ object PlayerEngine {
         mainHandler.post {
             cancelOpenWatchdog()
             cancelExoFirstFrameWatchdog()
+            cancelExoRetry()
             stopExoProgressPolling()
             exoPlayer?.let { exo ->
                 runCatching { exo.stop(); exo.clearMediaItems() }

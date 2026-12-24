@@ -35,7 +35,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
-            TAG="v2.2.0"
+            TAG="v2.3.0"
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -55,15 +55,16 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
           else
             gh release create "$RELEASE_TAG" "$APK_FILE" \
-              --title "KMBS Video Player TV $RELEASE_TAG (Manual Engine Lock, Multi-Select, Resizable Grid)" \
+              --title "KMBS Video Player TV $RELEASE_TAG (Google Drive OkHttp HTTP/2 & Source Error Fix)" \
               --notes "Dedicated **Android TV / Google TV / Fire TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
 
           ### Install
-          Download \`$APK_FILE\` onto your TV and install directly over v2.1.0-tv (Android 7.0 / API 24+).
+          Download \`$APK_FILE\` onto your TV and install directly over v2.2.0-tv (Android 7.0 / API 24+).
 
-          ### What's New in v2.2.0-tv
-          - **No Automatic Decoder Switching:** Disabled all auto-fallbacks during Google Drive buffering, errors, watchdogs, and file loads — your selected engine (\`EXO 4K\`, \`VLC HW+\`, \`VLC HW\`, \`VLC JNI\`, \`VLC SW\`) stays strictly locked until you switch it manually (full manual engine buttons added to the error overlay)
-          - **Multi-Select Folders & Videos + Queue / Shuffle:** Select any combination of **folders** and **video files** inside **Google Drive / Shared Drives** or **Local Library** and tap **Play Selected** or **Shuffle Selected** (recursively gathers every video inside selected Drive folders & subfolders with full pagination!)
-          - **Resizable Grid Layout in EVERY Folder (Small / Med / Large):** Shared, persisted **List / Grid** toggle with **Small / Med / Large** size buttons across **All Videos**, **Local Folders**, **every opened Local Folder**, and **every Google Drive / Shared Drive folder**
-          - **Crisp Google Drive Video Thumbnails:** Requests \`thumbnailLink\` from Drive API v3 and upgrades resolution (\`=s320\` / \`=s480\` / \`=s640\`) via an LRU-cached TV-safe loader so thumbnails look sharp even in Large grid mode"
+          ### What's Fixed in v2.3.0-tv
+          - **Fixed Google Drive \`Source error\` after 2–3 videos:** Replaced Java \`HttpURLConnection\` with **OkHttp HTTP/2** (\`media3-datasource-okhttp\`) with a clean 4-connection pool, proper socket cancellation (\`exo.stop() / clearMediaItems()\`) before opening the next video, and standard Android TV \`User-Agent\`
+          - **Gentler Drive Buffering & Thumbnail Throttling:** Tuned buffer target (\`35s / 28 MB\`) and reduced thumbnail concurrency to \`2\` so switching videos doesn't trigger Google Drive burst throttling
+          - **Same-Engine Smart Retry & Auto-Recovery:** Retries transient HTTP \`429 / 408 / 5xx\` / socket resets (and \`HTTP 416\` invalid resume range from \`0\`) right inside **\`EXO 4K\`** without ever switching decoder engines automatically
+          - **Explicit MIME Hints & \`acknowledgeAbuse=true\`:** Added container MIME hints (\`MKV\`, \`MP4\`, \`WebM\`, \`MOV\`, \`TS\`, \`AVI\`, audio formats) so \`application/octet-stream\` Drive responses parse reliably
+          - **Real Error Diagnostics:** Shows the exact HTTP status code and reason (e.g., \`HTTP 403\`, \`HTTP 429\`, \`HTTP 401\`, \`HTTP 404\`) instead of generic \`Source error\`"
           fi

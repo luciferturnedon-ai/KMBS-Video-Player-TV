@@ -12,8 +12,8 @@ android {
         applicationId = "com.kmbs.videoplayer.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.2.0-tv"
+        versionCode = 5
+        versionName = "2.3.0-tv"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -70,7 +70,7 @@ dependencies {
     implementation("androidx.media:media:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Primary Android TV 4K engine: Media3 ExoPlayer (native zero-copy SurfaceView MediaCodec + HTTP range streaming)
+    // Primary Android TV 4K engine: Media3 ExoPlayer (native zero-copy SurfaceView MediaCodec + OkHttp HTTP/2 streaming)
     val media3Version = "1.5.1"
     implementation("androidx.media3:media3-common:$media3Version")
     implementation("androidx.media3:media3-exoplayer:$media3Version")
@@ -79,6 +79,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-smoothstreaming:$media3Version")
     implementation("androidx.media3:media3-exoplayer-rtsp:$media3Version")
     implementation("androidx.media3:media3-datasource:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
 
     // Fallback engine: LibVLC for exotic containers/codecs (RMVB, DivX, FLV, SMB/DLNA, Casting)
