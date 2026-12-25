@@ -178,12 +178,12 @@ class GoogleDriveStore(context: Context) {
     private val prefs = context.getSharedPreferences("omniplay_gdrive", Context.MODE_PRIVATE)
 
     var accessToken: String
-        get() = prefs.getString("access_token", "") ?: ""
-        set(value) = prefs.edit().putString("access_token", value.trim()).apply()
+        get() = SecureSecretStore.getSecret(prefs, "access_token")
+        set(value) = SecureSecretStore.putSecret(prefs, "access_token", value)
 
     var refreshToken: String
-        get() = prefs.getString("refresh_token", "") ?: ""
-        set(value) = prefs.edit().putString("refresh_token", value.trim()).apply()
+        get() = SecureSecretStore.getSecret(prefs, "refresh_token")
+        set(value) = SecureSecretStore.putSecret(prefs, "refresh_token", value)
 
     var tokenExpiresAtMs: Long
         get() = prefs.getLong("token_expires_at_ms", 0L)
@@ -194,8 +194,16 @@ class GoogleDriveStore(context: Context) {
         set(value) = prefs.edit().putString("oauth_client_id", value.trim()).apply()
 
     var oauthClientSecret: String
-        get() = prefs.getString("oauth_client_secret", "") ?: ""
-        set(value) = prefs.edit().putString("oauth_client_secret", value.trim()).apply()
+        get() = SecureSecretStore.getSecret(prefs, "oauth_client_secret")
+        set(value) = SecureSecretStore.putSecret(prefs, "oauth_client_secret", value)
+
+    /**
+     * Optional trusted HTTPS OAuth callback service URL for phone-only authorization.
+     * Empty by default — standard TV-native loopback OAuth handles callbacks on the TV itself.
+     */
+    var customHttpsRedirectUri: String
+        get() = prefs.getString("custom_https_redirect_uri", "") ?: ""
+        set(value) = prefs.edit().putString("custom_https_redirect_uri", value.trim()).apply()
 
     var accountEmail: String
         get() = prefs.getString("account_email", "") ?: ""
@@ -206,8 +214,8 @@ class GoogleDriveStore(context: Context) {
         set(value) = prefs.edit().putString("account_name", value.trim()).apply()
 
     var apiKey: String
-        get() = prefs.getString("api_key", "") ?: ""
-        set(value) = prefs.edit().putString("api_key", value.trim()).apply()
+        get() = SecureSecretStore.getSecret(prefs, "api_key")
+        set(value) = SecureSecretStore.putSecret(prefs, "api_key", value)
 
     var rootFolderId: String
         get() = prefs.getString("root_folder_id", "root")?.ifBlank { "root" } ?: "root"
@@ -232,13 +240,13 @@ class GoogleDriveStore(context: Context) {
         newRefreshToken: String? = null,
         expiresInSec: Long = 3600L
     ) {
-        val editor = prefs.edit()
-            .putString("access_token", newAccessToken.trim())
+        SecureSecretStore.putSecret(prefs, "access_token", newAccessToken)
+        prefs.edit()
             .putLong("token_expires_at_ms", System.currentTimeMillis() + (expiresInSec.coerceAtLeast(60L) * 1000L))
+            .apply()
         if (!newRefreshToken.isNullOrBlank()) {
-            editor.putString("refresh_token", newRefreshToken.trim())
+            SecureSecretStore.putSecret(prefs, "refresh_token", newRefreshToken)
         }
-        editor.apply()
     }
 
     fun clearGoogleAccount() {

@@ -12,8 +12,8 @@ android {
         applicationId = "com.kmbs.videoplayer.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.4.0-tv"
+        versionCode = 7
+        versionName = "2.4.1-tv"
 
         vectorDrawables {
             useSupportLibrary = true

@@ -279,6 +279,78 @@ fun DriveTab(
         }
     }
 
+    fun startFirestickBrowserSignIn() {
+        if (driveStore.oauthClientId.isBlank()) {
+            Toast.makeText(
+                context,
+                "First enter your Desktop OAuth Client ID once via Phone Setup or Settings.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val session = runCatching {
+            LocalAuthServer.startLoopbackOAuthListener(
+                scope = scope,
+                clientId = driveStore.oauthClientId,
+                onCodeReceived = { sess, code, state ->
+                    scope.launch {
+                        val res = GoogleOAuthClient.completeSignInWithCode(
+                            store = driveStore,
+                            session = sess,
+                            codeOrUrl = code,
+                            validatedStateFromLoopback = state
+                        )
+                        isSigningInBrowser = false
+                        // Bring KMBS Video Player TV back to the foreground after TV browser redirect
+                        runCatching {
+                            val bringFront = Intent(context, com.omniplay.player.MainActivity::class.java).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                                )
+                            }
+                            context.startActivity(bringFront)
+                        }
+                        res.onSuccess { info ->
+                            syncStoreState()
+                            folderStack.clear()
+                            folderStack.add(rootFolderId to "Drive Root")
+                            val who = info.email.ifBlank { info.displayName }.ifBlank { "Google Account" }
+                            Toast.makeText(context, "Signed in as $who!", Toast.LENGTH_LONG).show()
+                            loadCurrentFolder()
+                        }.onFailure { err ->
+                            Toast.makeText(context, "Google sign-in failed: ${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onError = { msg ->
+                    isSigningInBrowser = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            )
+        }.getOrNull()
+        if (session == null) {
+            Toast.makeText(context, "Could not start TV OAuth callback server.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isSigningInBrowser = true
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session.authUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            isSigningInBrowser = false
+            LocalAuthServer.stopLoopbackListener()
+            Toast.makeText(
+                context,
+                "No browser found on this TV. Install Amazon Silk / TV Bro or configure an HTTPS callback URL in Phone Setup.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     fun startPhoneSetup() {
         val info = LocalAuthServer.startPhoneSetupServer(
             scope = scope,
@@ -299,6 +371,11 @@ fun DriveTab(
                     syncStoreState()
                     Toast.makeText(context, "Saved Drive settings from phone!", Toast.LENGTH_SHORT).show()
                 },
+                onStartTvOAuth = {
+                    phoneSetupInfo = null
+                    LocalAuthServer.stopPhoneSetupServer()
+                    startFirestickBrowserSignIn()
+                },
                 onCloudServerAdded = { srv ->
                     Toast.makeText(context, "Added '${srv.name}' to Network / Cloud tab!", Toast.LENGTH_LONG).show()
                 }
@@ -308,64 +385,6 @@ fun DriveTab(
             Toast.makeText(context, "Could not detect Wi-Fi IP address. Connect Firestick/TV to Wi-Fi.", Toast.LENGTH_LONG).show()
         } else {
             phoneSetupInfo = info
-        }
-    }
-
-    fun startFirestickBrowserSignIn() {
-        if (driveStore.oauthClientId.isBlank()) {
-            startPhoneSetup()
-            Toast.makeText(
-                context,
-                "First enter your Desktop OAuth Client ID once via Phone Setup or Settings.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        val session = runCatching {
-            LocalAuthServer.startLoopbackOAuthListener(
-                scope = scope,
-                clientId = driveStore.oauthClientId,
-                onCodeReceived = { sess, code ->
-                    scope.launch {
-                        val res = GoogleOAuthClient.completeSignInWithCode(driveStore, sess, code)
-                        isSigningInBrowser = false
-                        res.onSuccess { info ->
-                            syncStoreState()
-                            folderStack.clear()
-                            folderStack.add(rootFolderId to "Drive Root")
-                            val who = info.email.ifBlank { info.displayName }.ifBlank { "Google Account" }
-                            Toast.makeText(context, "Signed in as $who!", Toast.LENGTH_LONG).show()
-                            loadCurrentFolder()
-                        }.onFailure { err ->
-                            Toast.makeText(context, "Google sign-in failed: ${err.message}", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                },
-                onError = { msg ->
-                    isSigningInBrowser = false
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                }
-            )
-        }.getOrNull()
-        if (session == null) {
-            Toast.makeText(context, "Could not start local callback server.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        isSigningInBrowser = true
-        runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session.authUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.onFailure {
-            isSigningInBrowser = false
-            LocalAuthServer.stopLoopbackListener()
-            Toast.makeText(
-                context,
-                "No browser found on this TV — use 'Setup via Phone (Wi-Fi)' instead!",
-                Toast.LENGTH_LONG
-            ).show()
-            startPhoneSetup()
         }
     }
 
@@ -542,15 +561,47 @@ fun DriveTab(
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { startFirestickBrowserSignIn() },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (isSignedInGoogle) SurfaceElevated else SuccessMint, contentColor = if (isSignedInGoogle) TextPrimary else Color(0xFF041A12)),
+                            onClick = {
+                                if (isSigningInBrowser) {
+                                    LocalAuthServer.stopLoopbackListener()
+                                    isSigningInBrowser = false
+                                    Toast.makeText(context, "Google sign-in cancelled.", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    startFirestickBrowserSignIn()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = when {
+                                    isSigningInBrowser -> ErrorCoral
+                                    isSignedInGoogle -> SurfaceElevated
+                                    else -> SuccessMint
+                                },
+                                contentColor = when {
+                                    isSigningInBrowser -> Color.White
+                                    isSignedInGoogle -> TextPrimary
+                                    else -> Color(0xFF041A12)
+                                }
+                            ),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp), Color.White),
                             contentPadding = PaddingValues(vertical = 10.dp)
                         ) {
-                            Icon(Icons.Rounded.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                if (isSigningInBrowser) Icons.Rounded.Close else Icons.Rounded.AccountCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isSignedInGoogle) "Switch Google" else "Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                            Text(
+                                when {
+                                    isSigningInBrowser -> "Cancel Sign-In"
+                                    isSignedInGoogle -> "Switch Google"
+                                    else -> "Sign in with Google"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1
+                            )
                         }
                         Button(
                             onClick = { startPhoneSetup() },
@@ -1235,9 +1286,9 @@ fun DriveTab(
                     }
                     Text(
                         "On your phone you can:\n" +
-                            "• Paste your Desktop OAuth Client ID & Secret once (no TV typing!)\n" +
-                            "• Sign into Google with your Gmail & password on your phone\n" +
-                            "• Add WebDAV / SMB / FTP cloud drives with username & password",
+                            "• Paste your Desktop OAuth Client ID & Secret once (encrypted on TV only)\n" +
+                            "• Tap \"Start Google Sign-In on TV\" — TV browser handles callback cleanly\n" +
+                            "• Add WebDAV / SMB / FTP / SFTP cloud drives with username & password",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

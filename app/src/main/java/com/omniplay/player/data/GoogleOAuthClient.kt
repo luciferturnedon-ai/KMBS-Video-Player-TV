@@ -30,9 +30,8 @@ object GoogleOAuthClient {
     private const val REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
     private const val ABOUT_ENDPOINT = "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)"
     private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
-
-    // Default loopback redirect URI when signing in from a phone/laptop instead of Firestick browser
-    const val MANUAL_REDIRECT_URI = "http://127.0.0.1:18765/callback"
+    private const val SESSION_TTL_MS = 10 * 60 * 1000L // 10 minutes
+    private const val DEPRECATED_OOB_URI = "urn:ietf:params:oauth:wg:oauth:2.0:oob"
 
     private val refreshMutex = Mutex()
     private val secureRandom = SecureRandom()
@@ -42,8 +41,11 @@ object GoogleOAuthClient {
         val codeChallenge: String,
         val state: String,
         val redirectUri: String,
-        val authUrl: String
-    )
+        val authUrl: String,
+        val expiresAtMs: Long = System.currentTimeMillis() + SESSION_TTL_MS
+    ) {
+        val isExpired: Boolean get() = System.currentTimeMillis() > expiresAtMs
+    }
 
     data class TokenResult(
         val accessToken: String,
@@ -56,7 +58,52 @@ object GoogleOAuthClient {
         val displayName: String
     )
 
+    data class CallbackParams(
+        val code: String?,
+        val state: String?,
+        val error: String?,
+        val errorDescription: String?
+    )
+
+    /**
+     * Validates an optional user-supplied HTTPS OAuth callback service URL.
+     * Strictly rejects:
+     * - deprecated OOB URIs
+     * - plain HTTP URLs
+     * - localhost / loopback (`127.0.0.1`, `::1`, `0.0.0.0`)
+     * - private RFC 1918 / link-local LAN IPs (`10.*`, `172.16-31.*`, `192.168.*`, `169.254.*`)
+     */
+    fun isValidHttpsCallbackUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.equals(DEPRECATED_OOB_URI, ignoreCase = true)) return false
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        val host = uri.host?.lowercase()?.trim()?.trim('[', ']') ?: return false
+        if (host.isEmpty()) return false
+        if (host == "localhost" || host.endsWith(".localhost") || host == "0.0.0.0" || host == "::1") return false
+        if (host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) return false
+        val ipv4 = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$").matchEntire(host)
+        if (ipv4 != null) {
+            val a = ipv4.groupValues[1].toIntOrNull() ?: return false
+            val b = ipv4.groupValues[2].toIntOrNull() ?: return false
+            if (a == 172 && b in 16..31) return false
+        }
+        return true
+    }
+
+    fun stateMatches(expected: String, actual: String?): Boolean {
+        if (expected.isBlank() || actual.isNullOrBlank()) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            actual.toByteArray(Charsets.UTF_8)
+        )
+    }
+
     fun createPkceSession(clientId: String, redirectUri: String): PkceSession {
+        require(!redirectUri.equals(DEPRECATED_OOB_URI, ignoreCase = true)) {
+            "Deprecated OAuth out-of-band redirect URI is not allowed."
+        }
         val verifierBytes = ByteArray(48)
         secureRandom.nextBytes(verifierBytes)
         val verifier = Base64.encodeToString(verifierBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -64,7 +111,8 @@ object GoogleOAuthClient {
         val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         val challenge = Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
-        val stateBytes = ByteArray(16)
+        // 256-bit cryptographically secure CSRF state parameter
+        val stateBytes = ByteArray(32)
         secureRandom.nextBytes(stateBytes)
         val state = Base64.encodeToString(stateBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
@@ -88,30 +136,31 @@ object GoogleOAuthClient {
             codeChallenge = challenge,
             state = state,
             redirectUri = redirectUri,
-            authUrl = url
+            authUrl = url,
+            expiresAtMs = System.currentTimeMillis() + SESSION_TTL_MS
         )
     }
 
-    /**
-     * Accepts either a full redirected URL (`http://127.0.0.1:.../callback?code=...`)
-     * or a raw authorization code pasted by the user.
-     */
-    fun extractAuthCode(input: String): String? {
+    fun parseCallbackParams(input: String): CallbackParams {
         val trimmed = input.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            return runCatching { Uri.parse(trimmed).getQueryParameter("code") }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
+        if (trimmed.isEmpty()) return CallbackParams(null, null, null, null)
+        val uri = when {
+            trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) ->
+                runCatching { Uri.parse(trimmed) }.getOrNull()
+            trimmed.contains("code=") || trimmed.contains("state=") || trimmed.contains("error=") ->
+                runCatching { Uri.parse("https://placeholder.local/?${trimmed.trimStart('?')}") }.getOrNull()
+            else -> null
         }
-        val queryMatch = Regex("[?&]code=([^&\\s]+)").find(trimmed)
-        if (queryMatch != null) {
-            return runCatching { java.net.URLDecoder.decode(queryMatch.groupValues[1], "UTF-8") }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
+        return if (uri != null) {
+            CallbackParams(
+                code = uri.getQueryParameter("code")?.takeIf { it.isNotBlank() },
+                state = uri.getQueryParameter("state")?.takeIf { it.isNotBlank() },
+                error = uri.getQueryParameter("error")?.takeIf { it.isNotBlank() },
+                errorDescription = uri.getQueryParameter("error_description")?.takeIf { it.isNotBlank() }
+            )
+        } else {
+            CallbackParams(null, null, null, null)
         }
-        // Raw auth code fallback (e.g., 4/0A...)
-        return if (trimmed.length >= 12 && !trimmed.contains(" ")) trimmed else null
     }
 
     suspend fun exchangeCodeForTokens(
@@ -272,11 +321,33 @@ object GoogleOAuthClient {
     suspend fun completeSignInWithCode(
         store: GoogleDriveStore,
         session: PkceSession,
-        codeOrUrl: String
+        codeOrUrl: String,
+        validatedStateFromLoopback: String? = null
     ): Result<AccountInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val code = extractAuthCode(codeOrUrl)
-                ?: throw IllegalArgumentException("Could not find an authorization code in what was pasted.")
+            if (session.isExpired) {
+                throw IllegalStateException("Google sign-in session expired. Please start sign-in again.")
+            }
+            val parsed = parseCallbackParams(codeOrUrl)
+            val code: String
+            val state: String?
+            if (validatedStateFromLoopback != null) {
+                // TV-native loopback already extracted and matched query parameters directly
+                code = codeOrUrl.trim().takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("Google did not return an authorization code.")
+                state = validatedStateFromLoopback
+            } else {
+                if (!parsed.error.isNullOrBlank()) {
+                    val reason = parsed.errorDescription ?: parsed.error
+                    throw IllegalStateException("Google sign-in cancelled or denied: $reason")
+                }
+                code = parsed.code
+                    ?: throw IllegalArgumentException("Paste the full HTTPS callback URL containing both code and state.")
+                state = parsed.state
+            }
+            if (!stateMatches(session.state, state)) {
+                throw SecurityException("OAuth state validation failed (possible CSRF or stale link). Please retry.")
+            }
             val tokens = exchangeCodeForTokens(
                 clientId = store.oauthClientId,
                 clientSecret = store.oauthClientSecret,
