@@ -22,6 +22,13 @@ object DriveThumbnailLoader {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
+    @Volatile
+    private var rateLimitCooldownUntilMs: Long = 0L
+
+    fun pauseAfterQuotaError(cooldownMs: Long = 60_000L) {
+        rateLimitCooldownUntilMs = System.currentTimeMillis() + cooldownMs
+    }
+
     fun upgradeThumbnailUrl(rawUrl: String, targetSizePx: Int): String {
         val size = targetSizePx.coerceIn(220, 720)
         return rawUrl.replace(Regex("=s\\d+$"), "=s$size")
@@ -40,11 +47,13 @@ object DriveThumbnailLoader {
     ): Bitmap? {
         val key = "${fileId}_$targetSizePx"
         cache.get(key)?.let { return it }
+        if (System.currentTimeMillis() < rateLimitCooldownUntilMs) return null
 
         val upgradedUrl = upgradeThumbnailUrl(rawUrl, targetSizePx)
         return withContext(Dispatchers.IO) {
             fetchSemaphore.withPermit {
                 cache.get(key)?.let { return@withPermit it }
+                if (System.currentTimeMillis() < rateLimitCooldownUntilMs) return@withPermit null
                 runCatching {
                     val conn = (URL(upgradedUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
@@ -56,13 +65,19 @@ object DriveThumbnailLoader {
                         }
                     }
                     try {
-                        if (conn.responseCode in 200..299) {
-                            conn.inputStream.use { stream ->
+                        val code = conn.responseCode
+                        when {
+                            code in 200..299 -> conn.inputStream.use { stream ->
                                 val bmp = BitmapFactory.decodeStream(stream)
                                 if (bmp != null) cache.put(key, bmp)
                                 bmp
                             }
-                        } else null
+                            code == 403 || code == 429 -> {
+                                pauseAfterQuotaError(60_000L)
+                                null
+                            }
+                            else -> null
+                        }
                     } finally {
                         conn.disconnect()
                     }

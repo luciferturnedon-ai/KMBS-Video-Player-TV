@@ -1,6 +1,8 @@
 package com.omniplay.player.ui.library
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +23,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -28,7 +32,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
@@ -42,6 +48,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -60,6 +67,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -84,6 +92,9 @@ import androidx.compose.ui.unit.sp
 import com.omniplay.player.data.DriveThumbnailLoader
 import com.omniplay.player.data.GoogleDriveClient
 import com.omniplay.player.data.GoogleDriveStore
+import com.omniplay.player.data.GoogleOAuthClient
+import com.omniplay.player.data.LocalAuthServer
+import com.omniplay.player.data.NetworkServerStore
 import com.omniplay.player.model.BrowserViewMode
 import com.omniplay.player.model.DriveItem
 import com.omniplay.player.model.DriveSavedLink
@@ -94,6 +105,7 @@ import com.omniplay.player.ui.theme.ElectricCyan
 import com.omniplay.player.ui.theme.ErrorCoral
 import com.omniplay.player.ui.theme.IndigoAccent
 import com.omniplay.player.ui.theme.OutlineSubtle
+import com.omniplay.player.ui.theme.SuccessMint
 import com.omniplay.player.ui.theme.SurfaceDark
 import com.omniplay.player.ui.theme.SurfaceElevated
 import com.omniplay.player.ui.theme.TextPrimary
@@ -116,9 +128,17 @@ fun DriveTab(
     val scope = rememberCoroutineScope()
 
     var accessToken by remember { mutableStateOf(driveStore.accessToken) }
+    var refreshToken by remember { mutableStateOf(driveStore.refreshToken) }
+    var oauthClientId by remember { mutableStateOf(driveStore.oauthClientId) }
+    var accountEmail by remember { mutableStateOf(driveStore.accountEmail) }
+    var accountName by remember { mutableStateOf(driveStore.accountName) }
     var apiKey by remember { mutableStateOf(driveStore.apiKey) }
     var rootFolderId by remember { mutableStateOf(driveStore.rootFolderId) }
     var savedLinks by remember { mutableStateOf(driveStore.loadSavedLinks()) }
+
+    val serverStore = remember(context) { NetworkServerStore(context) }
+    var isSigningInBrowser by remember { mutableStateOf(false) }
+    var phoneSetupInfo by remember { mutableStateOf<LocalAuthServer.PhoneSetupInfo?>(null) }
 
     var viewMode by remember {
         mutableStateOf(
@@ -150,7 +170,25 @@ fun DriveTab(
     var showConfigDialog by remember { mutableStateOf(false) }
     var showAddLinkDialog by remember { mutableStateOf(false) }
 
-    val isConfigured = accessToken.isNotBlank() || apiKey.isNotBlank()
+    val isConfigured = accessToken.isNotBlank() || refreshToken.isNotBlank() || apiKey.isNotBlank()
+    val isSignedInGoogle = refreshToken.isNotBlank() || (accessToken.isNotBlank() && accountEmail.isNotBlank())
+
+    fun syncStoreState() {
+        accessToken = driveStore.accessToken
+        refreshToken = driveStore.refreshToken
+        oauthClientId = driveStore.oauthClientId
+        accountEmail = driveStore.accountEmail
+        accountName = driveStore.accountName
+        apiKey = driveStore.apiKey
+        rootFolderId = driveStore.rootFolderId
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            LocalAuthServer.stopLoopbackListener()
+            LocalAuthServer.stopPhoneSetupServer()
+        }
+    }
 
     fun updateViewMode(next: BrowserViewMode) {
         viewMode = next
@@ -185,9 +223,14 @@ fun DriveTab(
             isLoadingMore = false
             errorMsg = null
             driveItems = emptyList()
-            val result = GoogleDriveClient.listFolder(
+            val freshToken = if (driveStore.refreshToken.isNotBlank() && driveStore.oauthClientId.isNotBlank()) {
+                GoogleOAuthClient.getValidAccessToken(driveStore).also { accessToken = it }
+            } else {
+                accessToken
+            }
+            var result = GoogleDriveClient.listFolder(
                 folderId = currentId,
-                accessToken = accessToken,
+                accessToken = freshToken,
                 apiKey = apiKey,
                 onProgress = { partial, isDone ->
                     driveItems = partial
@@ -195,6 +238,27 @@ fun DriveTab(
                     isLoadingMore = !isDone
                 }
             )
+            // Retry once with forced OAuth refresh on HTTP 401
+            val firstErr = result.exceptionOrNull()?.message.orEmpty()
+            if (result.isFailure &&
+                driveStore.refreshToken.isNotBlank() &&
+                (firstErr.contains("401") || firstErr.contains("expired", true) || firstErr.contains("authError", true))
+            ) {
+                val refreshed = GoogleOAuthClient.getValidAccessToken(driveStore, forceRefresh = true)
+                if (refreshed.isNotBlank()) {
+                    accessToken = refreshed
+                    result = GoogleDriveClient.listFolder(
+                        folderId = currentId,
+                        accessToken = refreshed,
+                        apiKey = apiKey,
+                        onProgress = { partial, isDone ->
+                            driveItems = partial
+                            isLoading = false
+                            isLoadingMore = !isDone
+                        }
+                    )
+                }
+            }
             result.onSuccess { list ->
                 driveItems = list
             }.onFailure { err ->
@@ -212,6 +276,96 @@ fun DriveTab(
             }
             isLoading = false
             isLoadingMore = false
+        }
+    }
+
+    fun startPhoneSetup() {
+        val info = LocalAuthServer.startPhoneSetupServer(
+            scope = scope,
+            driveStore = driveStore,
+            serverStore = serverStore,
+            callbacks = LocalAuthServer.SetupCallbacks(
+                onGoogleConnected = {
+                    syncStoreState()
+                    phoneSetupInfo = null
+                    LocalAuthServer.stopPhoneSetupServer()
+                    folderStack.clear()
+                    folderStack.add(rootFolderId to "Drive Root")
+                    val who = accountEmail.ifBlank { accountName }.ifBlank { "Google Account" }
+                    Toast.makeText(context, "Signed in as $who!", Toast.LENGTH_LONG).show()
+                    loadCurrentFolder()
+                },
+                onDriveConfigSaved = {
+                    syncStoreState()
+                    Toast.makeText(context, "Saved Drive settings from phone!", Toast.LENGTH_SHORT).show()
+                },
+                onCloudServerAdded = { srv ->
+                    Toast.makeText(context, "Added '${srv.name}' to Network / Cloud tab!", Toast.LENGTH_LONG).show()
+                }
+            )
+        )
+        if (info == null) {
+            Toast.makeText(context, "Could not detect Wi-Fi IP address. Connect Firestick/TV to Wi-Fi.", Toast.LENGTH_LONG).show()
+        } else {
+            phoneSetupInfo = info
+        }
+    }
+
+    fun startFirestickBrowserSignIn() {
+        if (driveStore.oauthClientId.isBlank()) {
+            startPhoneSetup()
+            Toast.makeText(
+                context,
+                "First enter your Desktop OAuth Client ID once via Phone Setup or Settings.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val session = runCatching {
+            LocalAuthServer.startLoopbackOAuthListener(
+                scope = scope,
+                clientId = driveStore.oauthClientId,
+                onCodeReceived = { sess, code ->
+                    scope.launch {
+                        val res = GoogleOAuthClient.completeSignInWithCode(driveStore, sess, code)
+                        isSigningInBrowser = false
+                        res.onSuccess { info ->
+                            syncStoreState()
+                            folderStack.clear()
+                            folderStack.add(rootFolderId to "Drive Root")
+                            val who = info.email.ifBlank { info.displayName }.ifBlank { "Google Account" }
+                            Toast.makeText(context, "Signed in as $who!", Toast.LENGTH_LONG).show()
+                            loadCurrentFolder()
+                        }.onFailure { err ->
+                            Toast.makeText(context, "Google sign-in failed: ${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onError = { msg ->
+                    isSigningInBrowser = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            )
+        }.getOrNull()
+        if (session == null) {
+            Toast.makeText(context, "Could not start local callback server.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isSigningInBrowser = true
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session.authUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            isSigningInBrowser = false
+            LocalAuthServer.stopLoopbackListener()
+            Toast.makeText(
+                context,
+                "No browser found on this TV — use 'Setup via Phone (Wi-Fi)' instead!",
+                Toast.LENGTH_LONG
+            ).show()
+            startPhoneSetup()
         }
     }
 
@@ -233,9 +387,12 @@ fun DriveTab(
         scope.launch {
             isGatheringSelection = true
             gatheringStatusText = "Gathering videos from ${folderIds.size} selected folder${if (folderIds.size == 1) "" else "s"}…"
+            val freshToken = if (driveStore.refreshToken.isNotBlank() && driveStore.oauthClientId.isNotBlank()) {
+                GoogleOAuthClient.getValidAccessToken(driveStore).also { accessToken = it }
+            } else accessToken
             val res = GoogleDriveClient.listPlayableRecursive(
                 folderIds = folderIds,
-                accessToken = accessToken,
+                accessToken = freshToken,
                 apiKey = apiKey,
                 onStatus = { count, folderHint ->
                     gatheringStatusText = "Scanning $folderHint… ($count videos found)"
@@ -249,7 +406,7 @@ fun DriveTab(
                 (directFiles + nestedFiles).forEach { item ->
                     if (seen.add(item.id)) combined.add(item)
                 }
-                val queue = combined.map { GoogleDriveClient.toMediaItem(it, accessToken, apiKey) }
+                val queue = combined.map { GoogleDriveClient.toMediaItem(it, freshToken, apiKey) }
                 exitSelectionMode()
                 if (queue.isEmpty()) {
                     Toast.makeText(context, "No playable videos found in selected folders.", Toast.LENGTH_SHORT).show()
@@ -330,30 +487,96 @@ fun DriveTab(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.Cloud, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(22.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Google Drive Playback", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Google Drive Playback", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            if (isSignedInGoogle) {
+                                Text(
+                                    text = "Signed in as ${accountEmail.ifBlank { accountName }.ifBlank { "Google Account" }} • Auto-Refresh ON",
+                                    color = SuccessMint,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else if (isSigningInBrowser) {
+                                Text(
+                                    text = "Waiting for Google sign-in in TV browser…",
+                                    color = ElectricCyan,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                        if (isSignedInGoogle) {
+                            IconButton(
+                                onClick = {
+                                    val tok = driveStore.refreshToken.ifBlank { driveStore.accessToken }
+                                    driveStore.clearGoogleAccount()
+                                    syncStoreState()
+                                    driveItems = emptyList()
+                                    folderStack.clear()
+                                    scope.launch { GoogleOAuthClient.revokeToken(tok) }
+                                    Toast.makeText(context, "Signed out of Google Drive.", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(32.dp).tvFocusHighlight(RoundedCornerShape(16.dp), ErrorCoral)
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "Sign out", tint = ErrorCoral, modifier = Modifier.size(18.dp))
+                            }
+                        }
                         IconButton(
                             onClick = { showConfigDialog = true },
                             modifier = Modifier.size(32.dp).tvFocusHighlight(RoundedCornerShape(16.dp))
                         ) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "Drive API settings", tint = ElectricCyan, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.Settings, contentDescription = "Drive settings", tint = ElectricCyan, modifier = Modifier.size(20.dp))
                         }
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Pick multiple videos from Drive app, paste links, or browse Shared Drive folders with full 3,000+ loading, thumbnails & multi-folder shuffle.",
+                        text = if (isSignedInGoogle) {
+                            "Permanent OAuth sign-in active. Browse 3,000+ videos, Shared Drives, thumbnails & multi-folder shuffle."
+                        } else {
+                            "Sign in with your Gmail using Firestick Browser or Phone Setup (permanent auto-refresh — no API key rate limits!)."
+                        },
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { onPickFromDriveApp(false) },
-                            colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF04131E)),
+                            onClick = { startFirestickBrowserSignIn() },
+                            colors = ButtonDefaults.buttonColors(containerColor = if (isSignedInGoogle) SurfaceElevated else SuccessMint, contentColor = if (isSignedInGoogle) TextPrimary else Color(0xFF041A12)),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp), Color.White),
                             contentPadding = PaddingValues(vertical = 10.dp)
                         ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isSignedInGoogle) "Switch Google" else "Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                        }
+                        Button(
+                            onClick = { startPhoneSetup() },
+                            colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated, contentColor = ElectricCyan),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(1.dp, ElectricCyan.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .tvFocusHighlight(RoundedCornerShape(10.dp), ElectricCyan),
+                            contentPadding = PaddingValues(vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Setup via Phone (Wi-Fi)", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onPickFromDriveApp(false) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF04131E)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp), Color.White),
+                            contentPadding = PaddingValues(vertical = 9.dp)
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Pick Videos", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
@@ -362,9 +585,9 @@ fun DriveTab(
                             colors = ButtonDefaults.buttonColors(containerColor = IndigoAccent, contentColor = Color(0xFF0F1028)),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp), Color.White),
-                            contentPadding = PaddingValues(vertical = 10.dp)
+                            contentPadding = PaddingValues(vertical = 9.dp)
                         ) {
-                            Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Pick & Shuffle", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
@@ -855,33 +1078,44 @@ fun DriveTab(
     }
 
     if (showConfigDialog) {
+        var clientIdInput by remember { mutableStateOf(oauthClientId) }
+        var clientSecretInput by remember { mutableStateOf(driveStore.oauthClientSecret) }
         var tokenInput by remember { mutableStateOf(accessToken) }
         var keyInput by remember { mutableStateOf(apiKey) }
         var folderInput by remember { mutableStateOf(rootFolderId) }
+        var showAdvanced by remember { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = { showConfigDialog = false },
             containerColor = SurfaceDark,
-            title = { Text("Google Drive API Settings", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Google Drive Settings", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
                     Text(
-                        "Use an OAuth Access Token for private files/folders, or a Google Drive API Key for public folders. Stored locally on your device only.",
+                        "One-time setup for permanent Gmail sign-in on Firestick/TV:\n" +
+                            "1. In Google Cloud Console → Credentials → Create OAuth client ID → choose \"Desktop app\".\n" +
+                            "2. Paste Client ID & Secret below (or tap \"Setup via Phone\" to paste from your phone).\n" +
+                            "3. Tap \"Sign in with Google\" — your TV stays signed in permanently with auto-refresh!",
                         color = TextSecondary,
-                        fontSize = 11.sp
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
                     )
                     OutlinedTextField(
-                        value = tokenInput,
-                        onValueChange = { tokenInput = it },
-                        label = { Text("OAuth Access Token (private)") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        value = clientIdInput,
+                        onValueChange = { clientIdInput = it },
+                        label = { Text("Desktop OAuth Client ID") },
+                        placeholder = { Text("xxxx.apps.googleusercontent.com") },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
-                        value = keyInput,
-                        onValueChange = { keyInput = it },
-                        label = { Text("API Key (public folders)") },
+                        value = clientSecretInput,
+                        onValueChange = { clientSecretInput = it },
+                        label = { Text("Desktop OAuth Client Secret") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
@@ -896,28 +1130,128 @@ fun DriveTab(
                         colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    TextButton(
+                        onClick = { showAdvanced = !showAdvanced },
+                        modifier = Modifier.align(Alignment.Start)
+                    ) {
+                        Text(
+                            if (showAdvanced) "Hide Advanced (API Key / Manual Token)" else "Show Advanced (API Key / Manual Token)",
+                            color = ElectricCyan,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (showAdvanced) {
+                        OutlinedTextField(
+                            value = keyInput,
+                            onValueChange = { keyInput = it },
+                            label = { Text("API Key (public folders only)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { tokenInput = it },
+                            label = { Text("Manual OAuth Token (optional)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         val parsedFolder = GoogleDriveClient.extractDriveId(folderInput) ?: folderInput.trim().ifBlank { "root" }
+                        driveStore.oauthClientId = clientIdInput
+                        driveStore.oauthClientSecret = clientSecretInput
                         driveStore.accessToken = tokenInput
                         driveStore.apiKey = keyInput
                         driveStore.rootFolderId = parsedFolder
-                        accessToken = driveStore.accessToken
-                        apiKey = driveStore.apiKey
-                        rootFolderId = driveStore.rootFolderId
+                        syncStoreState()
                         folderStack.clear()
                         folderStack.add(rootFolderId to "Drive Root")
                         showConfigDialog = false
-                        loadCurrentFolder()
+                        if (isConfigured) loadCurrentFolder()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF04131E))
-                ) { Text("Connect", fontWeight = FontWeight.Bold) }
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { showConfigDialog = false }) { Text("Cancel", color = TextSecondary) }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        showConfigDialog = false
+                        startPhoneSetup()
+                    }) { Text("Use Phone", color = IndigoAccent) }
+                    TextButton(onClick = { showConfigDialog = false }) { Text("Cancel", color = TextSecondary) }
+                }
+            }
+        )
+    }
+
+    phoneSetupInfo?.let { info ->
+        AlertDialog(
+            onDismissRequest = {
+                LocalAuthServer.stopPhoneSetupServer()
+                phoneSetupInfo = null
+            },
+            containerColor = SurfaceDark,
+            title = { Text("Setup via Phone (Same Wi-Fi)", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Open this address on your phone browser (same Wi-Fi as Firestick/TV):",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Surface(
+                        color = SurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, ElectricCyan.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = info.url,
+                                color = ElectricCyan,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "TV PIN: ${info.pin}",
+                                color = SuccessMint,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Text(
+                        "On your phone you can:\n" +
+                            "• Paste your Desktop OAuth Client ID & Secret once (no TV typing!)\n" +
+                            "• Sign into Google with your Gmail & password on your phone\n" +
+                            "• Add WebDAV / SMB / FTP cloud drives with username & password",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        LocalAuthServer.stopPhoneSetupServer()
+                        phoneSetupInfo = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Color(0xFF04131E))
+                ) { Text("Close", fontWeight = FontWeight.Bold) }
             }
         )
     }

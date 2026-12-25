@@ -47,6 +47,33 @@ object GoogleDriveClient {
         return input.contains("/folders/", ignoreCase = true)
     }
 
+    fun buildPublicDownloadUrl(fileId: String): String =
+        "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+
+    fun parseDriveError(body: String, httpCode: Int): Pair<String?, String> {
+        return runCatching {
+            val errObj = JSONObject(body).optJSONObject("error")
+            val message = errObj?.optString("message", "")?.takeIf { it.isNotBlank() }
+            val reason = errObj?.optJSONArray("errors")
+                ?.optJSONObject(0)
+                ?.optString("reason", "")
+                ?.takeIf { it.isNotBlank() }
+            val friendly = when (reason) {
+                "downloadQuotaExceeded" -> "Google Drive daily download quota exceeded for this file"
+                "userRateLimitExceeded", "rateLimitExceeded" -> "Google Drive rate limit reached (wait 1–2 min or sign in with Google)"
+                "cannotDownloadFile" -> "Owner disabled downloads for this Google Drive file"
+                "insufficientFilePermissions", "forbidden" -> "No permission to access this file (check sharing or sign in with Google)"
+                "authError", "invalidCredentials" -> "Google sign-in token expired"
+                "dailyLimitExceeded" -> "Google Cloud API project daily limit reached"
+                "accessNotConfigured" -> "Google Drive API is not enabled in your Cloud project"
+                else -> message ?: "HTTP $httpCode from Google Drive"
+            }
+            reason to friendly
+        }.getOrElse {
+            null to "HTTP $httpCode from Google Drive"
+        }
+    }
+
     fun buildStreamUrl(fileId: String, accessToken: String = "", apiKey: String = ""): String {
         return when {
             accessToken.isNotBlank() ->
@@ -54,7 +81,7 @@ object GoogleDriveClient {
             apiKey.isNotBlank() ->
                 "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true&acknowledgeAbuse=true&key=${URLEncoder.encode(apiKey, "UTF-8")}"
             else ->
-                "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+                buildPublicDownloadUrl(fileId)
         }
     }
 
@@ -161,10 +188,8 @@ object GoogleDriveClient {
                 }
 
                 if (code !in 200..299) {
-                    val msg = runCatching {
-                        JSONObject(body).optJSONObject("error")?.optString("message")
-                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP $code from Google Drive API"
-                    throw RuntimeException(msg)
+                    val (reason, friendly) = parseDriveError(body, code)
+                    throw RuntimeException(if (reason != null) "$friendly [$reason]" else friendly)
                 }
 
                 val json = JSONObject(body)

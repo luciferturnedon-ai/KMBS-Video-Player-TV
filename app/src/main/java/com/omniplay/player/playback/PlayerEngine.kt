@@ -50,7 +50,11 @@ import androidx.media3.ui.PlayerView
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.IOException
+import com.omniplay.player.data.DriveThumbnailLoader
 import com.omniplay.player.data.EqualizerStore
+import com.omniplay.player.data.GoogleDriveClient
+import com.omniplay.player.data.GoogleDriveStore
+import com.omniplay.player.data.GoogleOAuthClient
 import com.omniplay.player.data.PlaybackHistoryStore
 import com.omniplay.player.model.AspectMode
 import com.omniplay.player.model.DecoderMode
@@ -164,6 +168,8 @@ object PlayerEngine {
     private var exoFirstFrameWatchdog: Runnable? = null
     private var exoRetryCount = 0
     private var exoRetriedFromZero = false
+    private var exoRetriedAuthRefresh = false
+    private var exoRetriedPublicDriveFallback = false
     private var exoRetryRunnable: Runnable? = null
     private val sharedOkHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -570,9 +576,15 @@ object PlayerEngine {
 
                 val curItem = _state.value.currentItem
                 val cause = error.cause
-                val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val httpEx = cause as? HttpDataSource.InvalidResponseCodeException
+                val httpCode = httpEx?.responseCode
+                val driveReason = if (httpEx != null) extractDriveErrorReason(httpEx) else null
                 val causeDetail = describeExoError(error)
                 val gen = loadGeneration.get()
+
+                if (httpCode == 403 || httpCode == 429) {
+                    DriveThumbnailLoader.pauseAfterQuotaError(60_000L)
+                }
 
                 // Auto-recover HTTP 416 (Range Not Satisfiable when resuming) once from 0 on the SAME EXO 4K engine
                 if (httpCode == 416 && curItem != null && !exoRetriedFromZero) {
@@ -585,15 +597,49 @@ object PlayerEngine {
                     return
                 }
 
+                // Auto-refresh expired Google OAuth token once on HTTP 401 (SAME EXO 4K engine!)
+                if (httpCode == 401 && curItem != null && curItem.id.startsWith("gdrive_") && !exoRetriedAuthRefresh) {
+                    val ctx = appContext
+                    if (ctx != null && GoogleDriveStore(ctx).refreshToken.isNotBlank()) {
+                        exoRetriedAuthRefresh = true
+                        _state.update { it.copy(isBuffering = true, statusNotice = "Refreshing Google sign-in token…", errorMessage = null) }
+                        ioExecutor.execute {
+                            val fresh = GoogleOAuthClient.getValidAccessTokenBlocking(GoogleDriveStore(ctx), forceRefresh = true)
+                            if (fresh.isNotBlank() && loadGeneration.get() == gen) {
+                                val updated = resolveFreshDriveItem(ctx, curItem, forceToken = fresh)
+                                mainHandler.post {
+                                    if (loadGeneration.get() == gen && _state.value.usesExoPlayer) {
+                                        playWithExoOnMain(ctx, updated, gen)
+                                    }
+                                }
+                            } else if (loadGeneration.get() == gen) {
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = false,
+                                        statusNotice = null,
+                                        errorMessage = "Google sign-in expired — open Google Drive tab and sign in again."
+                                    )
+                                }
+                            }
+                        }
+                        return
+                    }
+                }
+
                 // Auto-retry transient Google Drive rate limits / socket drops up to 2 times on the SAME EXO 4K engine (never switches engines!)
+                val isRateLimit = httpCode == 429 ||
+                    driveReason == "userRateLimitExceeded" ||
+                    driveReason == "rateLimitExceeded" ||
+                    (httpCode == 403 && causeDetail.contains("rate", ignoreCase = true))
                 val isTransientDriveError = httpCode == 429 || httpCode == 408 ||
                     (httpCode != null && httpCode in 500..504) ||
-                    (httpCode == 403 && causeDetail.contains("rate", ignoreCase = true)) ||
+                    isRateLimit ||
                     (cause is IOException && httpCode == null)
                 if (isTransientDriveError && curItem != null && exoRetryCount < 2) {
                     exoRetryCount++
                     val attempt = exoRetryCount
-                    val delayMs = attempt * 2_000L
+                    val delayMs = attempt * 2_500L
                     val resumeAt = _positionMs.value.takeIf { it > 2_000L }
                     _state.update {
                         it.copy(
@@ -612,6 +658,39 @@ object PlayerEngine {
                     exoRetryRunnable = r
                     mainHandler.postDelayed(r, delayMs)
                     return
+                }
+
+                // If Google Drive API v3 returned HTTP 403 (e.g. API key rate/project limit), try ONE direct
+                // public download fallback on the SAME EXO 4K engine (never switches decoder engines!).
+                val isHardPermissionBlock = driveReason == "cannotDownloadFile" || driveReason == "insufficientFilePermissions"
+                if (httpCode == 403 &&
+                    !isHardPermissionBlock &&
+                    curItem != null &&
+                    curItem.uriString.contains("googleapis.com/drive/v3/files/") &&
+                    !exoRetriedPublicDriveFallback
+                ) {
+                    val fileId = GoogleDriveClient.extractDriveId(curItem.uriString)
+                        ?: curItem.id.removePrefix("gdrive_").takeIf { curItem.id.startsWith("gdrive_") }
+                    if (!fileId.isNullOrBlank()) {
+                        exoRetriedPublicDriveFallback = true
+                        val fallbackItem = curItem.copy(
+                            uriString = GoogleDriveClient.buildPublicDownloadUrl(fileId),
+                            vlcOptions = curItem.vlcOptions.filterNot { it.startsWith(":http-header=Authorization:", true) }
+                        )
+                        _state.update {
+                            it.copy(
+                                isBuffering = true,
+                                statusNotice = "Drive API returned 403 — trying direct download route on EXO 4K…",
+                                errorMessage = null
+                            )
+                        }
+                        mainHandler.post {
+                            if (loadGeneration.get() == gen && _state.value.usesExoPlayer) {
+                                playWithExoOnMain(appContext ?: return@post, fallbackItem, gen)
+                            }
+                        }
+                        return
+                    }
                 }
 
                 _state.update {
@@ -699,20 +778,34 @@ object PlayerEngine {
         exoRetryRunnable = null
     }
 
+    private fun extractDriveErrorReason(ex: HttpDataSource.InvalidResponseCodeException): String? {
+        val body = runCatching { String(ex.responseBody, Charsets.UTF_8) }.getOrNull().orEmpty()
+        if (body.isBlank()) return null
+        return GoogleDriveClient.parseDriveError(body, ex.responseCode).first
+    }
+
     private fun describeExoError(error: PlaybackException): String {
         val cause = error.cause
         if (cause is HttpDataSource.InvalidResponseCodeException) {
             val code = cause.responseCode
-            val hint = when (code) {
-                401 -> "Token expired — update OAuth token"
-                403 -> "Forbidden / Google Drive rate limit or download quota"
-                404 -> "File not found or no access"
-                416 -> "Invalid byte range on resume"
-                429 -> "Too many requests — Google Drive throttled"
-                in 500..504 -> "Google Drive server busy"
-                else -> cause.responseMessage ?: "HTTP error"
+            val body = runCatching { String(cause.responseBody, Charsets.UTF_8) }.getOrNull().orEmpty()
+            val (reason, parsedHint) = if (body.isNotBlank() && body.trimStart().startsWith("{")) {
+                GoogleDriveClient.parseDriveError(body, code)
+            } else {
+                null to ""
             }
-            return "HTTP $code: $hint"
+            val hint = parsedHint.ifBlank {
+                when (code) {
+                    401 -> "Sign-in token expired — reconnect Google Drive"
+                    403 -> "Forbidden / Google Drive rate limit or download quota"
+                    404 -> "File not found or no access"
+                    416 -> "Invalid byte range on resume"
+                    429 -> "Too many requests — Google Drive throttled"
+                    in 500..504 -> "Google Drive server busy"
+                    else -> cause.responseMessage ?: "HTTP error"
+                }
+            }
+            return if (reason != null) "HTTP $code [$reason]: $hint" else "HTTP $code: $hint"
         }
         val shortCode = error.errorCodeName.replace("ERROR_CODE_", "").replace("_", " ").lowercase()
         val detail = cause?.message?.takeIf { it.isNotBlank() }
@@ -1176,6 +1269,8 @@ object PlayerEngine {
         mainHandler.post { cancelExoRetry() }
         exoRetryCount = 0
         exoRetriedFromZero = false
+        exoRetriedAuthRefresh = false
+        exoRetriedPublicDriveFallback = false
 
         if (resetFallbackHistory || lastFallbackItemId != item.id) {
             lastFallbackItemId = item.id
@@ -1216,25 +1311,44 @@ object PlayerEngine {
             mainHandler.post { requestAudioFocusAndReceiver(context) }
         }
 
-        // Resolve resume position off the main thread, then dispatch to selected engine
+        // Resolve resume position and refresh any expired Google OAuth token off the main thread
         ioExecutor.execute {
             if (historyStore == null) historyStore = PlaybackHistoryStore(context)
             val savedPos = resumeOverrideMs ?: (historyStore?.getPosition(item.uriString) ?: 0L)
             pendingResumeMs = savedPos
             hasAppliedInitialResume = false
+            val resolvedItem = if (item.id.startsWith("gdrive_")) resolveFreshDriveItem(context, item) else item
             if (loadGeneration.get() != gen) return@execute
 
             if (activeMode == DecoderMode.EXO) {
                 mainHandler.post {
                     if (loadGeneration.get() != gen) return@post
                     stopInactiveEngineFor(targetIsExo = true)
-                    playWithExoOnMain(context, item, gen)
+                    playWithExoOnMain(context, resolvedItem, gen)
                 }
             } else {
                 mainHandler.post { stopInactiveEngineFor(targetIsExo = false) }
-                playWithVlcAsync(context, item, activeMode, gen)
+                playWithVlcAsync(context, resolvedItem, activeMode, gen)
             }
         }
+    }
+
+    private fun resolveFreshDriveItem(context: Context, item: MediaItem, forceToken: String? = null): MediaItem {
+        val store = GoogleDriveStore(context)
+        val freshToken = forceToken ?: if (store.refreshToken.isNotBlank() && store.oauthClientId.isNotBlank()) {
+            GoogleOAuthClient.getValidAccessTokenBlocking(store)
+        } else {
+            store.accessToken
+        }
+        val fileId = item.id.removePrefix("gdrive_").takeIf { item.id.startsWith("gdrive_") }
+            ?: GoogleDriveClient.extractDriveId(item.uriString)
+            ?: return item
+        if (freshToken.isBlank()) return item
+        val cleanedOpts = item.vlcOptions.filterNot { it.startsWith(":http-header=Authorization:", true) }
+        return item.copy(
+            uriString = GoogleDriveClient.buildStreamUrl(fileId, accessToken = freshToken, apiKey = store.apiKey),
+            vlcOptions = cleanedOpts + ":http-header=Authorization: Bearer $freshToken"
+        )
     }
 
     private fun extractHttpHeaders(item: MediaItem): Map<String, String> {

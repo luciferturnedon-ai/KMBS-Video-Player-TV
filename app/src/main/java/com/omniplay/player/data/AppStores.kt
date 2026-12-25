@@ -181,6 +181,30 @@ class GoogleDriveStore(context: Context) {
         get() = prefs.getString("access_token", "") ?: ""
         set(value) = prefs.edit().putString("access_token", value.trim()).apply()
 
+    var refreshToken: String
+        get() = prefs.getString("refresh_token", "") ?: ""
+        set(value) = prefs.edit().putString("refresh_token", value.trim()).apply()
+
+    var tokenExpiresAtMs: Long
+        get() = prefs.getLong("token_expires_at_ms", 0L)
+        set(value) = prefs.edit().putLong("token_expires_at_ms", value).apply()
+
+    var oauthClientId: String
+        get() = prefs.getString("oauth_client_id", "") ?: ""
+        set(value) = prefs.edit().putString("oauth_client_id", value.trim()).apply()
+
+    var oauthClientSecret: String
+        get() = prefs.getString("oauth_client_secret", "") ?: ""
+        set(value) = prefs.edit().putString("oauth_client_secret", value.trim()).apply()
+
+    var accountEmail: String
+        get() = prefs.getString("account_email", "") ?: ""
+        set(value) = prefs.edit().putString("account_email", value.trim()).apply()
+
+    var accountName: String
+        get() = prefs.getString("account_name", "") ?: ""
+        set(value) = prefs.edit().putString("account_name", value.trim()).apply()
+
     var apiKey: String
         get() = prefs.getString("api_key", "") ?: ""
         set(value) = prefs.edit().putString("api_key", value.trim()).apply()
@@ -196,6 +220,36 @@ class GoogleDriveStore(context: Context) {
     var browserGridSizeName: String
         get() = prefs.getString("browser_grid_size", "MEDIUM") ?: "MEDIUM"
         set(value) = prefs.edit().putString("browser_grid_size", value).apply()
+
+    val hasOAuthCredentials: Boolean
+        get() = oauthClientId.isNotBlank()
+
+    val hasOAuthSession: Boolean
+        get() = refreshToken.isNotBlank() || accessToken.isNotBlank()
+
+    fun saveOAuthTokens(
+        newAccessToken: String,
+        newRefreshToken: String? = null,
+        expiresInSec: Long = 3600L
+    ) {
+        val editor = prefs.edit()
+            .putString("access_token", newAccessToken.trim())
+            .putLong("token_expires_at_ms", System.currentTimeMillis() + (expiresInSec.coerceAtLeast(60L) * 1000L))
+        if (!newRefreshToken.isNullOrBlank()) {
+            editor.putString("refresh_token", newRefreshToken.trim())
+        }
+        editor.apply()
+    }
+
+    fun clearGoogleAccount() {
+        prefs.edit()
+            .remove("access_token")
+            .remove("refresh_token")
+            .remove("token_expires_at_ms")
+            .remove("account_email")
+            .remove("account_name")
+            .apply()
+    }
 
     fun loadSavedLinks(): List<DriveSavedLink> {
         val raw = prefs.getString("saved_links", null) ?: return emptyList()

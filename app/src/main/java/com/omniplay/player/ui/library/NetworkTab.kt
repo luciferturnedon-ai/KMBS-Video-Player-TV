@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import com.omniplay.player.data.NetworkBrowser
 import com.omniplay.player.data.NetworkServerStore
 import com.omniplay.player.data.RemoteEntry
+import com.omniplay.player.data.WebDavClient
 import com.omniplay.player.model.BrowserViewMode
 import com.omniplay.player.model.GridSize
 import com.omniplay.player.model.MediaItem
@@ -113,6 +114,7 @@ fun NetworkTab(
 
     val discoveredLan = remember { mutableStateListOf<RemoteEntry>() }
     var browsingStack by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
+    var activeWebDavServer by remember { mutableStateOf<NetworkServer?>(null) }
     var browsedEntries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var isBrowsing by remember { mutableStateOf(false) }
     var browseError by remember { mutableStateOf<String?>(null) }
@@ -165,20 +167,34 @@ fun NetworkTab(
         }
     }
 
-    fun openRemoteDir(entry: RemoteEntry, pushStack: Boolean = true) {
+    fun openRemoteDir(
+        entry: RemoteEntry,
+        pushStack: Boolean = true,
+        webDavServer: NetworkServer? = activeWebDavServer
+    ) {
         scope.launch {
             isBrowsing = true
             browseError = null
+            activeWebDavServer = webDavServer
             if (pushStack) browsingStack = browsingStack + entry
-            val libVlc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                PlayerEngine.ensureInitialized(context)
-            }
-            NetworkBrowser.listDirectory(libVlc, entry.uriString, entry.vlcOptions)
-                .onSuccess { list -> browsedEntries = list }
-                .onFailure { err ->
-                    browsedEntries = emptyList()
-                    browseError = err.message ?: "Could not open remote directory"
+            if (webDavServer != null) {
+                WebDavClient.listDirectory(entry.uriString, webDavServer.username, webDavServer.password)
+                    .onSuccess { list -> browsedEntries = list }
+                    .onFailure { err ->
+                        browsedEntries = emptyList()
+                        browseError = err.message ?: "Could not open WebDAV cloud folder"
+                    }
+            } else {
+                val libVlc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    PlayerEngine.ensureInitialized(context)
                 }
+                NetworkBrowser.listDirectory(libVlc, entry.uriString, entry.vlcOptions)
+                    .onSuccess { list -> browsedEntries = list }
+                    .onFailure { err ->
+                        browsedEntries = emptyList()
+                        browseError = err.message ?: "Could not open remote directory"
+                    }
+            }
             isBrowsing = false
         }
     }
@@ -224,6 +240,7 @@ fun NetworkTab(
                         val popped = browsingStack.dropLast(1)
                         browsingStack = popped
                         if (popped.isNotEmpty()) openRemoteDir(popped.last(), pushStack = false)
+                        else activeWebDavServer = null
                     },
                     modifier = Modifier.tvFocusHighlight(RoundedCornerShape(20.dp))
                 ) {
@@ -453,12 +470,14 @@ fun NetworkTab(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable {
                                 openRemoteDir(
-                                    RemoteEntry(
+                                    entry = RemoteEntry(
                                         title = server.name,
-                                        uriString = server.toUriString(),
+                                        uriString = if (server.isWebDav) WebDavClient.toHttpUrl(server) else server.toUriString(),
                                         isDirectory = true,
                                         vlcOptions = server.toVlcOptions()
-                                    )
+                                    ),
+                                    pushStack = true,
+                                    webDavServer = if (server.isWebDav) server else null
                                 )
                             }
                     ) {
@@ -538,9 +557,9 @@ fun NetworkTab(
     }
 
     if (showAddServerDialog) {
-        val protocols = listOf("smb", "ftp", "sftp", "http", "https", "nfs")
+        val protocols = listOf("webdavs", "webdav", "smb", "ftp", "sftp", "http", "https", "nfs")
         var name by remember { mutableStateOf("") }
-        var protocol by remember { mutableStateOf("smb") }
+        var protocol by remember { mutableStateOf("webdavs") }
         var host by remember { mutableStateOf("") }
         var path by remember { mutableStateOf("") }
         var username by remember { mutableStateOf("") }
@@ -549,9 +568,14 @@ fun NetworkTab(
         AlertDialog(
             onDismissRequest = { showAddServerDialog = false },
             containerColor = SurfaceDark,
-            title = { Text("Add Network Share", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Add Cloud Drive / Network Share", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Connect Nextcloud, OwnCloud, Koofr, pCloud, InfiniCLOUD, Synology (WebDAVS), SMB, FTP, or SFTP using your real username/email and password.",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(protocols) { p ->
                             FilterChip(
@@ -566,10 +590,17 @@ fun NetworkTab(
                         }
                     }
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP (e.g. 192.168.1.10)") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Share / Folder (optional)") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username (optional)") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (optional)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = { Text(if (protocol.startsWith("webdav")) "Cloud Host (e.g. webdav.pcloud.com)" else "Host / IP (e.g. 192.168.1.10)") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Folder / WebDAV Path (optional)") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username / Email") }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password / App Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = ElectricCyan, unfocusedBorderColor = OutlineSubtle, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary), modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {

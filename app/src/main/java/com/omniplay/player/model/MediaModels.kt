@@ -78,28 +78,53 @@ data class CustomPlaylist(
 data class NetworkServer(
     val id: String,
     val name: String,
-    val protocol: String, // "smb", "ftp", "sftp", "http", "https", "nfs"
+    val protocol: String, // "webdavs", "webdav", "smb", "ftp", "sftp", "http", "https", "nfs"
     val host: String,
     val path: String = "",
     val username: String = "",
     val password: String = ""
 ) {
+    val isWebDav: Boolean
+        get() = protocol.equals("webdav", ignoreCase = true) || protocol.equals("webdavs", ignoreCase = true)
+
     fun toUriString(): String {
         val cleanProto = protocol.lowercase().trimEnd(':', '/')
-        val cleanHost = host.trim().trim('/')
+        val cleanHost = host.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("webdavs://")
+            .removePrefix("webdav://")
+            .trim('/')
         val cleanPath = path.trim().trimStart('/')
+        val userPrefix = if (
+            username.isNotBlank() &&
+            (cleanProto == "ftp" || cleanProto == "sftp")
+        ) {
+            val encUser = android.net.Uri.encode(username)
+            val encPass = if (password.isNotBlank()) ":${android.net.Uri.encode(password)}" else ""
+            "$encUser$encPass@"
+        } else ""
         return if (cleanPath.isEmpty()) {
-            "$cleanProto://$cleanHost/"
+            "$cleanProto://$userPrefix$cleanHost/"
         } else {
-            "$cleanProto://$cleanHost/$cleanPath"
+            "$cleanProto://$userPrefix$cleanHost/$cleanPath"
         }
     }
 
     fun toVlcOptions(): List<String> {
         val opts = mutableListOf<String>()
-        if (username.isNotBlank() && protocol.lowercase() == "smb") {
-            opts.add(":smb-user=$username")
-            if (password.isNotBlank()) opts.add(":smb-pwd=$password")
+        val proto = protocol.lowercase()
+        when {
+            username.isNotBlank() && proto == "smb" -> {
+                opts.add(":smb-user=$username")
+                if (password.isNotBlank()) opts.add(":smb-pwd=$password")
+            }
+            (username.isNotBlank() || password.isNotBlank()) &&
+                (proto == "http" || proto == "https" || proto == "webdav" || proto == "webdavs") -> {
+                com.omniplay.player.data.WebDavClient.buildBasicAuthHeader(username, password)?.let { auth ->
+                    opts.add(":http-header=Authorization: $auth")
+                }
+            }
         }
         return opts
     }
