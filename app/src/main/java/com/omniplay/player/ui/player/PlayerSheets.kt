@@ -3,6 +3,7 @@ package com.omniplay.player.ui.player
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -64,9 +66,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.omniplay.player.model.AspectMode
+import com.omniplay.player.model.AudioOutputInfo
+import com.omniplay.player.model.AudioOutputMode
+import com.omniplay.player.model.AudioSettingsState
 import com.omniplay.player.model.EqualizerState
 import com.omniplay.player.model.MediaItem
 import com.omniplay.player.model.RepeatMode
+import com.omniplay.player.model.TrackInfo
 import com.omniplay.player.playback.PlayerEngine
 import com.omniplay.player.ui.theme.ElectricCyan
 import com.omniplay.player.ui.theme.ErrorCoral
@@ -731,5 +737,287 @@ fun CastBottomSheet(
             }
         }
         Spacer(Modifier.height(14.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun AudioSettingsSheet(
+    audioSettings: AudioSettingsState,
+    audioInfo: AudioOutputInfo,
+    audioTracks: List<TrackInfo>,
+    onSelectTrack: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val languages = remember {
+        listOf("" to "Any", "ENG" to "ENG", "HIN" to "HIN", "TAM" to "TAM", "TEL" to "TEL", "MAL" to "MAL", "KAN" to "KAN", "JPN" to "JPN", "KOR" to "KOR", "SPA" to "SPA")
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = SurfaceDark) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 580.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Audiotrack, contentDescription = null, tint = ElectricCyan)
+                Spacer(Modifier.width(8.dp))
+                Text("Audio & Dolby Output", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = { PlayerEngine.refreshAudioCapabilities(context) },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh", color = ElectricCyan, fontSize = 12.sp)
+                }
+            }
+
+            // Live Audio Information Card (strictly verified from stream + AudioTrack!)
+            Surface(
+                color = SurfaceElevated,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, ElectricCyan.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("ACTIVE AUDIO PIPELINE", color = ElectricCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    AudioInfoRow("Codec", audioInfo.codecLabel)
+                    AudioInfoRow("Language", audioInfo.language ?: "—")
+                    AudioInfoRow("Channels", audioInfo.channelLabel)
+                    AudioInfoRow("Output Mode", audioSettings.outputMode.label)
+                    AudioInfoRow("Output Path", audioInfo.effectiveOutputLabel)
+                    AudioInfoRow(
+                        "Passthrough",
+                        if (audioInfo.isPassthroughActive) "ACTIVE (Bit-exact HDMI)" else "Inactive",
+                        valueColor = if (audioInfo.isPassthroughActive) SuccessMint else TextPrimary
+                    )
+                    AudioInfoRow("Endpoint", audioInfo.endpointSummary)
+
+                    // Verified Format Indicators — lit ONLY when genuinely verified!
+                    Spacer(Modifier.height(2.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        VerifiedFormatChip("Dolby Digital", audioInfo.isDolbyDigitalVerified)
+                        VerifiedFormatChip("Dolby Digital Plus", audioInfo.isDolbyDigitalPlusVerified)
+                        VerifiedFormatChip("Dolby TrueHD", audioInfo.isDolbyTrueHdVerified)
+                        VerifiedFormatChip("Dolby AC-4", audioInfo.isDolbyAc4Verified)
+                        VerifiedFormatChip("Dolby Atmos", audioInfo.isDolbyAtmosVerified, highlightColor = IndigoAccent)
+                    }
+                    if (audioInfo.isStreamAtmosCandidate && !audioInfo.isDolbyAtmosVerified) {
+                        Text(
+                            "Stream contains Atmos metadata, but active AudioTrack/endpoint is not outputting verified Atmos.",
+                            color = TextSecondary,
+                            fontSize = 10.sp
+                        )
+                    }
+                    audioInfo.fallbackReason?.let { reason ->
+                        Text(
+                            "Note: $reason",
+                            color = Color(0xFFFBBF24),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Text(
+                        "Indicators reflect real stream & hardware AudioTrack output — not a Dolby certification claim.",
+                        color = TextSecondary.copy(alpha = 0.78f),
+                        fontSize = 9.sp
+                    )
+                }
+            }
+
+            // Output Mode Selector: Auto / Passthrough / PCM
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Audio Output Mode", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    AudioOutputMode.entries.forEach { mode ->
+                        val selected = audioSettings.outputMode == mode
+                        Surface(
+                            color = if (selected) ElectricCyan.copy(alpha = 0.2f) else SurfaceElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(1.dp, if (selected) ElectricCyan else OutlineSubtle, RoundedCornerShape(10.dp))
+                                .tvFocusHighlight(RoundedCornerShape(10.dp), ElectricCyan)
+                                .clickable { PlayerEngine.setAudioOutputMode(context, mode) }
+                        ) {
+                            Text(
+                                text = mode.label,
+                                color = if (selected) ElectricCyan else TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+                Text(audioSettings.outputMode.summary, color = TextSecondary, fontSize = 11.sp)
+            }
+
+            // Toggles
+            HorizontalDivider(color = OutlineSubtle)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Automatic Audio Track Selection", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Prefer highest-quality compatible track for your TV/AVR", color = TextSecondary, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = audioSettings.autoTrackSelection,
+                    onCheckedChange = { PlayerEngine.setAutoAudioTrackSelection(context, it) },
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF04131E), checkedTrackColor = ElectricCyan)
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Audio Compatibility Mode", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Force compatible PCM output (prevents silent playback)", color = TextSecondary, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = audioSettings.compatibilityMode,
+                    onCheckedChange = { PlayerEngine.setAudioCompatibilityMode(context, it) },
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF04131E), checkedTrackColor = ElectricCyan)
+                )
+            }
+
+            // Preferred Audio Language
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Preferred Audio Language", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    languages.forEach { (code, label) ->
+                        val selected = audioSettings.preferredLanguage.equals(code, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { PlayerEngine.setPreferredAudioLanguage(context, code) },
+                            label = { Text(label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                                selectedLabelColor = ElectricCyan
+                            ),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                        )
+                    }
+                }
+            }
+
+            // Selectable Audio Tracks List
+            HorizontalDivider(color = OutlineSubtle)
+            Text("Audio Tracks (${audioTracks.size})", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            if (audioTracks.isEmpty()) {
+                Text("No selectable audio tracks reported yet.", color = TextSecondary, fontSize = 12.sp)
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    audioTracks.forEach { track ->
+                        Surface(
+                            color = if (track.isSelected) ElectricCyan.copy(alpha = 0.14f) else SurfaceElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    if (track.isSelected) ElectricCyan else OutlineSubtle,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .tvFocusHighlight(RoundedCornerShape(10.dp), ElectricCyan)
+                                .clickable {
+                                    onSelectTrack(track.id)
+                                    onDismiss()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.name,
+                                        color = if (track.isSelected) ElectricCyan else TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (track.isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val meta = buildString {
+                                        if (track.channelCount > 0) append("${track.channelCount}ch")
+                                        if (track.sampleRateHz > 0) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("${track.sampleRateHz / 1000} kHz")
+                                        }
+                                        if (track.bitrate > 0) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("${track.bitrate / 1000} kbps")
+                                        }
+                                        track.compatibilityNote?.let {
+                                            if (isNotEmpty()) append(" • ")
+                                            append(it)
+                                        }
+                                    }
+                                    if (meta.isNotBlank()) {
+                                        Text(
+                                            text = meta,
+                                            color = if (track.isCompatible) TextSecondary else ErrorCoral,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                }
+                                if (track.isAtmosCandidate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(end = 8.dp)
+                                            .background(IndigoAccent.copy(alpha = 0.22f), RoundedCornerShape(5.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("ATMOS", color = IndigoAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                if (track.isSelected) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun AudioInfoRow(label: String, value: String, valueColor: Color = TextPrimary) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = TextSecondary, fontSize = 11.sp, modifier = Modifier.width(96.dp))
+        Text(value, color = valueColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun VerifiedFormatChip(label: String, verified: Boolean, highlightColor: Color = SuccessMint) {
+    Box(
+        modifier = Modifier
+            .background(
+                if (verified) highlightColor.copy(alpha = 0.18f) else SurfaceDark,
+                RoundedCornerShape(6.dp)
+            )
+            .border(
+                1.dp,
+                if (verified) highlightColor else OutlineSubtle,
+                RoundedCornerShape(6.dp)
+            )
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = if (verified) "✓ $label" else label,
+            color = if (verified) highlightColor else TextSecondary.copy(alpha = 0.65f),
+            fontSize = 10.sp,
+            fontWeight = if (verified) FontWeight.Bold else FontWeight.Normal
+        )
     }
 }

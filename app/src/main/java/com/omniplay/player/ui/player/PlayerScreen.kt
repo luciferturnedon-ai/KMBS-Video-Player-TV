@@ -55,6 +55,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -887,6 +888,7 @@ fun PlayerScreen(
                             buildString {
                                 append("${mediaItem.formatBadge} • ${state.decoderMode.label}")
                                 state.videoCodecBadge?.let { append(" • $it") }
+                                state.audioOutputInfo.verifiedBadge?.let { append(" • $it") }
                                 if (state.queue.size > 1) append(" • ${state.currentIndex + 1}/${state.queue.size}")
                                 if (state.equalizer.volumeBoostPercent > 100) append(" • ${state.equalizer.volumeBoostPercent}%")
                             },
@@ -1063,8 +1065,17 @@ fun PlayerScreen(
                         ControlChipButton(Icons.Rounded.AspectRatio, "Crop • ${state.aspectMode.label}", active = cropModified) {
                             showAspectSheet = true
                         }
-                        ControlChipButton(Icons.Rounded.Audiotrack, "Audio") {
-                            PlayerEngine.refreshTracks(); showAudioSheet = true
+                        val audioChipLabel = state.audioOutputInfo.verifiedBadge
+                            ?.let { "Audio • $it" }
+                            ?: "Audio • ${state.audioSettings.outputMode.label}"
+                        ControlChipButton(
+                            Icons.Rounded.Audiotrack,
+                            audioChipLabel,
+                            active = state.audioOutputInfo.isPassthroughActive || state.audioOutputInfo.verifiedBadge != null
+                        ) {
+                            PlayerEngine.refreshAudioCapabilities(context)
+                            PlayerEngine.refreshTracks()
+                            showAudioSheet = true
                         }
                         ControlChipButton(Icons.Rounded.Subtitles, "Subs") {
                             PlayerEngine.refreshTracks(); showSubtitleSheet = true
@@ -1128,22 +1139,13 @@ fun PlayerScreen(
     if (showCastSheet) CastBottomSheet(state.castDevices, state.activeCastName) { showCastSheet = false }
 
     if (showAudioSheet) {
-        ModalBottomSheet(onDismissRequest = { showAudioSheet = false }, containerColor = SurfaceDark) {
-            Text("Audio Tracks", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
-            HorizontalDivider(color = OutlineSubtle)
-            if (state.audioTracks.isEmpty()) {
-                Text("No selectable audio tracks reported yet.", color = TextSecondary, modifier = Modifier.padding(20.dp))
-            } else {
-                LazyColumn(modifier = Modifier.padding(bottom = 24.dp)) {
-                    items(state.audioTracks) { track ->
-                        TrackRow(track.name, track.isSelected) {
-                            PlayerEngine.setAudioTrack(track.id)
-                            showAudioSheet = false
-                        }
-                    }
-                }
-            }
-        }
+        AudioSettingsSheet(
+            audioSettings = state.audioSettings,
+            audioInfo = state.audioOutputInfo,
+            audioTracks = state.audioTracks,
+            onSelectTrack = { id -> PlayerEngine.setAudioTrack(id) },
+            onDismiss = { showAudioSheet = false }
+        )
     }
 
     if (showSubtitleSheet) {
@@ -1207,11 +1209,14 @@ fun PlayerScreen(
             containerColor = SurfaceDark,
             title = { Text("Media Information", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
                     Text(mediaItem.title, color = ElectricCyan, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     HorizontalDivider(color = OutlineSubtle)
                     if (state.mediaInfoLines.isEmpty()) Text("Inspecting streams…", color = TextSecondary, fontSize = 13.sp)
-                    else state.mediaInfoLines.forEach { Text(it, color = TextPrimary, fontSize = 13.sp) }
+                    else state.mediaInfoLines.forEach { Text(it, color = TextPrimary, fontSize = 12.sp) }
                 }
             },
             confirmButton = { TextButton(onClick = { showInfoDialog = false }) { Text("Close", color = ElectricCyan) } }

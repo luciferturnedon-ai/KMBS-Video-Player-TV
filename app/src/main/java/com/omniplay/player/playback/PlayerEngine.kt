@@ -37,8 +37,14 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
+import android.media.AudioFormat
+import android.util.Log
+import androidx.media3.common.Format
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -50,6 +56,7 @@ import androidx.media3.ui.PlayerView
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.IOException
+import com.omniplay.player.data.AudioSettingsStore
 import com.omniplay.player.data.DriveThumbnailLoader
 import com.omniplay.player.data.EqualizerStore
 import com.omniplay.player.data.GoogleDriveClient
@@ -57,7 +64,11 @@ import com.omniplay.player.data.GoogleDriveStore
 import com.omniplay.player.data.GoogleOAuthClient
 import com.omniplay.player.data.PlaybackHistoryStore
 import com.omniplay.player.model.AspectMode
+import com.omniplay.player.model.AudioOutputInfo
+import com.omniplay.player.model.AudioOutputMode
+import com.omniplay.player.model.AudioSettingsState
 import com.omniplay.player.model.DecoderMode
+import com.omniplay.player.model.DolbyFormat
 import com.omniplay.player.model.EqualizerState
 import com.omniplay.player.model.MediaItem
 import com.omniplay.player.model.MediaKind
@@ -112,6 +123,8 @@ data class PlaybackUiState(
     val subtitleTracks: List<TrackInfo> = emptyList(),
     val mediaInfoLines: List<String> = emptyList(),
     val equalizer: EqualizerState = EqualizerState(),
+    val audioSettings: AudioSettingsState = AudioSettingsState(),
+    val audioOutputInfo: AudioOutputInfo = AudioOutputInfo(),
     val loopAMs: Long? = null,
     val loopBMs: Long? = null,
     val sleepRemainingSec: Long? = null,
@@ -124,6 +137,7 @@ data class PlaybackUiState(
 
 @OptIn(UnstableApi::class)
 object PlayerEngine {
+    private const val AUDIO_LOG_TAG = "KMBS-Dolby"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val initLock = Any()
 
@@ -155,6 +169,8 @@ object PlayerEngine {
     private var historyStore: PlaybackHistoryStore? = null
     @Volatile
     private var eqStore: EqualizerStore? = null
+    @Volatile
+    private var audioSettingsStore: AudioSettingsStore? = null
 
     // ===== Primary Engine: AndroidX Media3 ExoPlayer (Zero-copy SurfaceView 4K HDR / 1080p) =====
     private var exoPlayer: ExoPlayer? = null
@@ -170,6 +186,19 @@ object PlayerEngine {
     private var exoRetriedFromZero = false
     private var exoRetriedAuthRefresh = false
     private var exoRetriedPublicDriveFallback = false
+    private var exoRetriedAudioPcmFallback = false
+    @Volatile
+    private var forceTempPcmFallback = false
+    @Volatile
+    private var manualAudioTrackOverrideItemId: String? = null
+    @Volatile
+    private var lastExoAudioFormat: Format? = null
+    @Volatile
+    private var lastExoAudioTrackConfig: AudioSink.AudioTrackConfig? = null
+    @Volatile
+    private var dolbyFallbackReason: String? = null
+    @Volatile
+    private var exoSinkUsesPcmOnly = false
     private var exoRetryRunnable: Runnable? = null
     private val sharedOkHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -317,6 +346,32 @@ object PlayerEngine {
                 val savedEq = store.load()
                 _state.update { it.copy(equalizer = savedEq) }
             }
+            if (audioSettingsStore == null) {
+                val aStore = AudioSettingsStore(ctx)
+                audioSettingsStore = aStore
+                val savedAudio = aStore.load()
+                _state.update { it.copy(audioSettings = savedAudio) }
+            }
+            DolbyAudioCapabilities.startMonitoring(ctx) { caps ->
+                Log.i(AUDIO_LOG_TAG, "Endpoint changed — refreshing ExoPlayer audio state: ${caps.endpointSummary()}")
+                _state.update { s ->
+                    s.copy(audioOutputInfo = s.audioOutputInfo.copy(endpointSummary = caps.endpointSummary()))
+                }
+                mainHandler.post {
+                    if (exoPlayer != null && _state.value.usesExoPlayer) {
+                        val cur = _state.value.currentItem
+                        if (cur != null && shouldUsePcmSink(caps, _state.value.audioSettings) != exoSinkUsesPcmOnly) {
+                            rebuildExoForAudioChange(ctx, "Audio output changed (${caps.activeEndpointLabel})")
+                        } else {
+                            exoPlayer?.let { refreshExoTracks(it) }
+                        }
+                    }
+                }
+            }
+            val initialCaps = DolbyAudioCapabilities.snapshot.value
+            _state.update { s ->
+                s.copy(audioOutputInfo = s.audioOutputInfo.copy(endpointSummary = initialCaps.endpointSummary()))
+            }
         }
     }
 
@@ -377,13 +432,87 @@ object PlayerEngine {
         }
     }
 
+    private fun shouldUsePcmSink(
+        caps: DolbyAudioCapabilities.Snapshot,
+        settings: AudioSettingsState
+    ): Boolean {
+        if (forceTempPcmFallback) return true
+        if (settings.compatibilityMode) return true
+        if (settings.outputMode == AudioOutputMode.PCM) return true
+        if (caps.isBluetoothActive) return true
+        return false
+    }
+
+    private fun rebuildExoForAudioChange(ctx: Context, notice: String?) {
+        val curItem = _state.value.currentItem
+        val resumeMs = _positionMs.value.takeIf { it > 1_000L }
+        val wasPlaying = _state.value.isPlaying
+        Log.i(AUDIO_LOG_TAG, "Rebuilding ExoPlayer AudioSink: notice=$notice pcmOnly=${shouldUsePcmSink(DolbyAudioCapabilities.snapshot.value, _state.value.audioSettings)}")
+        releaseExoAudioFx()
+        attachedExoView?.player = null
+        runCatching { exoPlayer?.release() }
+        exoPlayer = null
+        exoTrackSelector = null
+        lastExoAudioTrackConfig = null
+        if (curItem != null && _state.value.usesExoPlayer) {
+            loadAndPlay(
+                context = ctx,
+                item = curItem,
+                resetLoop = false,
+                resumeOverrideMs = resumeMs,
+                resetFallbackHistory = false,
+                statusNotice = notice,
+                forcedMode = DecoderMode.EXO
+            )
+            if (!wasPlaying) {
+                mainHandler.postDelayed({ exoPlayer?.playWhenReady = false }, 250L)
+            }
+        }
+    }
+
     private fun ensureExoPlayerOnMain(ctx: Context): ExoPlayer {
         exoPlayer?.let { return it }
+
+        if (audioSettingsStore == null) {
+            val aStore = AudioSettingsStore(ctx)
+            audioSettingsStore = aStore
+            _state.update { it.copy(audioSettings = aStore.load()) }
+        }
+        val caps = DolbyAudioCapabilities.refresh(ctx)
+        val audioSettings = _state.value.audioSettings
+        val usePcmOnly = shouldUsePcmSink(caps, audioSettings)
+        exoSinkUsesPcmOnly = usePcmOnly
 
         val trackSelector = DefaultTrackSelector(ctx)
         exoTrackSelector = trackSelector
 
         val renderersFactory = object : DefaultRenderersFactory(ctx) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                val builder = if (usePcmOnly) {
+                    // Explicit PCM compatibility mode: omit Context so Media3's internal HDMI receiver
+                    // cannot re-enable compressed passthrough over TV speakers, Bluetooth, or fallback.
+                    @Suppress("DEPRECATION")
+                    DefaultAudioSink.Builder()
+                        .setAudioCapabilities(AudioCapabilities(intArrayOf(AudioFormat.ENCODING_PCM_16BIT), 2))
+                } else {
+                    // Auto/Passthrough: pass Context so Media3 tracks real HDMI/ARC/eARC capabilities natively
+                    DefaultAudioSink.Builder(context)
+                }
+                Log.i(
+                    AUDIO_LOG_TAG,
+                    "Building DefaultAudioSink mode=${audioSettings.outputMode} compat=${audioSettings.compatibilityMode} " +
+                        "tempPcm=$forceTempPcmFallback usePcmOnly=$usePcmOnly endpoint='${caps.activeEndpointLabel}'"
+                )
+                return builder
+                    .setEnableFloatOutput(enableFloatOutput && !usePcmOnly)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+
             override fun buildAudioRenderers(
                 context: Context,
                 extensionRendererMode: Int,
@@ -431,15 +560,76 @@ object PlayerEngine {
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setAudioAttributes(
-                Media3AudioAttributes.Builder()
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .setUsage(C.USAGE_MEDIA)
-                    .build(),
+                DolbyAudioCapabilities.movieAudioAttributes,
                 /* handleAudioFocus = */ false
             )
             .setHandleAudioBecomingNoisy(false)
             .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
             .build()
+
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+            ) {
+                if (!_state.value.usesExoPlayer) return
+                lastExoAudioFormat = format
+                Log.i(
+                    AUDIO_LOG_TAG,
+                    "Audio input format: mime=${format.sampleMimeType} codecs=${format.codecs} " +
+                        "ch=${format.channelCount} rate=${format.sampleRate} lang=${format.language} bitrate=${format.bitrate}"
+                )
+                refreshExoTracks(exo)
+            }
+
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                if (!_state.value.usesExoPlayer) return
+                lastExoAudioTrackConfig = audioTrackConfig
+                val isPassthrough = DolbyAudioCapabilities.isDolbyPassthroughEncoding(audioTrackConfig.encoding)
+                Log.i(
+                    AUDIO_LOG_TAG,
+                    "AudioTrack initialized: enc=${DolbyAudioCapabilities.encodingToShortName(audioTrackConfig.encoding)} " +
+                        "(${audioTrackConfig.encoding}) rate=${audioTrackConfig.sampleRate} chCfg=${audioTrackConfig.channelConfig} " +
+                        "passthrough=$isPassthrough offload=${audioTrackConfig.offload}"
+                )
+                if (isPassthrough) {
+                    // Never attach software DSP/EQ/boost over a compressed Dolby bitstream
+                    releaseExoAudioFx()
+                } else {
+                    applyExoAudioFx(exo.audioSessionId, _state.value.equalizer)
+                }
+                refreshExoTracks(exo)
+            }
+
+            override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                Log.w(AUDIO_LOG_TAG, "AudioSink error: ${audioSinkError.message}", audioSinkError)
+                if (!_state.value.usesExoPlayer) return
+                if (!exoSinkUsesPcmOnly && !exoRetriedAudioPcmFallback) {
+                    exoRetriedAudioPcmFallback = true
+                    forceTempPcmFallback = true
+                    dolbyFallbackReason = "Passthrough failed (${audioSinkError.javaClass.simpleName}) — switched to PCM fallback"
+                    mainHandler.post {
+                        rebuildExoForAudioChange(ctx, "Audio passthrough unavailable — switched to PCM compatibility")
+                    }
+                }
+            }
+
+            override fun onAudioCodecError(eventTime: AnalyticsListener.EventTime, audioCodecError: Exception) {
+                Log.w(AUDIO_LOG_TAG, "AudioCodec error: ${audioCodecError.message}", audioCodecError)
+                if (!_state.value.usesExoPlayer) return
+                if (!exoRetriedAudioPcmFallback) {
+                    exoRetriedAudioPcmFallback = true
+                    dolbyFallbackReason = "Audio decoder error (${audioCodecError.javaClass.simpleName}) — trying compatible track"
+                    mainHandler.post {
+                        trySelectCompatibleFallbackAudioTrack(exo)
+                    }
+                }
+            }
+        })
 
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -721,6 +911,12 @@ object PlayerEngine {
 
     private fun applyExoAudioFx(audioSessionId: Int, eqState: EqualizerState) {
         if (audioSessionId <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET) return
+        // Keep genuine Dolby bitstreams bit-exact: never attach PCM DSP effects while passthrough is active
+        val activeEnc = lastExoAudioTrackConfig?.encoding ?: 0
+        if (DolbyAudioCapabilities.isDolbyPassthroughEncoding(activeEnc)) {
+            releaseExoAudioFx()
+            return
+        }
         // Only attach DSP effects when actually needed — zero overhead at default 100% / EQ off!
         if (eqState.volumeBoostPercent > 100) {
             runCatching {
@@ -833,8 +1029,109 @@ object PlayerEngine {
         mainHandler.postDelayed(r, 12_000L)
     }
 
+    private fun formatAudioCodecLabel(mimeType: String?, codecs: String?): String {
+        return when (DolbyAudioCapabilities.matchDolbyFormat(mimeType, codecs)) {
+            DolbyFormat.EAC3_JOC -> "E-AC-3 JOC (Dolby Digital Plus)"
+            DolbyFormat.EAC3 -> "E-AC-3 (Dolby Digital Plus)"
+            DolbyFormat.AC3 -> "AC-3 (Dolby Digital)"
+            DolbyFormat.AC4 -> "AC-4 (Dolby AC-4)"
+            DolbyFormat.TRUEHD -> "Dolby TrueHD"
+            null -> mimeType?.substringAfter("/")?.uppercase() ?: codecs?.uppercase() ?: "Audio"
+        }
+    }
+
+    private fun scoreAudioTrack(
+        fmt: Format,
+        exoSupport: Int,
+        caps: DolbyAudioCapabilities.Snapshot,
+        settings: AudioSettingsState,
+        usePcmOnly: Boolean
+    ): Triple<Boolean, String, Int> {
+        val dolby = DolbyAudioCapabilities.matchDolbyFormat(fmt.sampleMimeType, fmt.codecs)
+        val isAtmos = DolbyAudioCapabilities.isAtmosStream(fmt.sampleMimeType, fmt.codecs, fmt.label)
+        val canPassthrough = !usePcmOnly && caps.supportsPassthroughFor(fmt.sampleMimeType, fmt.channelCount, fmt.sampleRate, fmt.codecs)
+        val canDecode = caps.supportsDecodeFor(fmt.sampleMimeType, fmt.codecs) || exoSupport == C.FORMAT_HANDLED
+
+        val compatible = when {
+            exoSupport == C.FORMAT_UNSUPPORTED_SUBTYPE || exoSupport == C.FORMAT_UNSUPPORTED_TYPE -> false
+            canPassthrough -> true
+            canDecode && exoSupport == C.FORMAT_HANDLED -> true
+            dolby != null && !canPassthrough && !canDecode -> false
+            else -> exoSupport == C.FORMAT_HANDLED
+        }
+
+        val note = when {
+            !compatible -> "Unsupported"
+            canPassthrough && settings.outputMode != AudioOutputMode.PCM -> if (isAtmos) "Passthrough (Atmos)" else "Passthrough"
+            usePcmOnly || dolby == null -> if (fmt.channelCount > 2 && caps.isStereoOnly) "Downmix PCM" else "PCM"
+            canDecode -> "Decode → PCM"
+            else -> "Compatible"
+        }
+
+        var score = 0
+        if (compatible) score += 10_000
+        val prefLang = settings.preferredLanguage.trim().lowercase()
+        val trackLang = fmt.language?.trim()?.lowercase().orEmpty()
+        if (prefLang.isNotEmpty() && trackLang.startsWith(prefLang)) score += 2_000
+
+        // Quality preference tailored to actual endpoint compatibility
+        val formatScore = when {
+            isAtmos && canPassthrough && !usePcmOnly -> 900
+            dolby == DolbyFormat.TRUEHD && canPassthrough && !usePcmOnly -> 850
+            dolby == DolbyFormat.EAC3_JOC && canPassthrough && !usePcmOnly -> 820
+            dolby == DolbyFormat.AC4 && canPassthrough && !usePcmOnly -> 780
+            dolby == DolbyFormat.EAC3 && canPassthrough && !usePcmOnly -> 740
+            dolby == DolbyFormat.AC3 && canPassthrough && !usePcmOnly -> 680
+            // When outputting PCM (TV speakers / Bluetooth / PCM mode), prefer clean native non-Dolby or decoded PCM
+            dolby == null && compatible -> 620
+            dolby == DolbyFormat.AC3 && canDecode -> 560
+            dolby == DolbyFormat.EAC3 && canDecode -> 550
+            isAtmos && canDecode -> 540
+            else -> 400
+        }
+        score += formatScore
+        val chBonus = fmt.channelCount.coerceIn(0, caps.maxChannelCount.coerceAtLeast(2)) * 20
+        score += chBonus
+        return Triple(compatible, note, score)
+    }
+
+    private fun trySelectCompatibleFallbackAudioTrack(exo: ExoPlayer) {
+        val selector = exoTrackSelector ?: return
+        val caps = DolbyAudioCapabilities.snapshot.value
+        val settings = _state.value.audioSettings
+        val fallbackBest = mutableListOf<Pair<Int, Triple<Int, Int, Int>>>() // score to (gIdx, tIdx, encodedId)
+        exo.currentTracks.groups.forEachIndexed { gIdx, group ->
+            if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+            for (tIdx in 0 until group.length) {
+                val fmt = group.getTrackFormat(tIdx)
+                val (ok, _, score) = scoreAudioTrack(fmt, group.getTrackSupport(tIdx), caps, settings, true)
+                if (ok && !group.isTrackSelected(tIdx)) {
+                    fallbackBest.add(score to Triple(gIdx, tIdx, (gIdx shl 16) or tIdx))
+                }
+            }
+        }
+        val best = fallbackBest.maxByOrNull { it.first }?.second
+        if (best != null) {
+            val group = exo.currentTracks.groups.getOrNull(best.first) ?: return
+            Log.i(AUDIO_LOG_TAG, "Falling back to compatible audio track id=${best.third}")
+            selector.parameters = selector.buildUponParameters()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, best.second))
+                .build()
+            refreshExoTracks(exo)
+        } else {
+            // Last resort: switch AudioSink to PCM compatibility
+            val ctx = appContext ?: return
+            forceTempPcmFallback = true
+            rebuildExoForAudioChange(ctx, "Audio decoder fallback — switched to PCM compatibility")
+        }
+    }
+
     private fun refreshExoTracks(exo: ExoPlayer, tracksOverride: Tracks? = null) {
         val tracks = tracksOverride ?: exo.currentTracks
+        val caps = DolbyAudioCapabilities.snapshot.value
+        val audioSettings = _state.value.audioSettings
+        val usePcmOnly = exoSinkUsesPcmOnly || shouldUsePcmSink(caps, audioSettings)
         val audioList = mutableListOf<TrackInfo>()
         val subList = mutableListOf<TrackInfo>()
         val infoLines = mutableListOf<String>()
@@ -847,6 +1144,10 @@ object PlayerEngine {
         infoLines.add("Engine: Media3 ExoPlayer (Zero-Copy SurfaceView)")
 
         var badge: String? = null
+        var selectedAudioFmt: Format? = null
+        var bestAutoCandidate: Triple<Int, Int, Int>? = null // score to (gIdx, tIdx)
+        var selectedAudioScore = Int.MIN_VALUE
+        var selectedAudioCompatible = true
 
         tracks.groups.forEachIndexed { gIdx, group ->
             for (tIdx in 0 until group.length) {
@@ -877,18 +1178,50 @@ object PlayerEngine {
                         }
                     }
                     C.TRACK_TYPE_AUDIO -> {
-                        val lang = fmt.language?.uppercase()?.takeIf { it.isNotBlank() } ?: ""
+                        val lang = fmt.language?.uppercase()?.takeIf { it.isNotBlank() }
+                        val isAtmos = DolbyAudioCapabilities.isAtmosStream(fmt.sampleMimeType, fmt.codecs, fmt.label)
+                        val (compatible, compatNote, score) = scoreAudioTrack(
+                            fmt,
+                            group.getTrackSupport(tIdx),
+                            caps,
+                            audioSettings,
+                            usePcmOnly
+                        )
+                        val codecShort = when (DolbyAudioCapabilities.matchDolbyFormat(fmt.sampleMimeType, fmt.codecs)) {
+                            DolbyFormat.EAC3_JOC -> "DD+ Atmos"
+                            DolbyFormat.EAC3 -> if (isAtmos) "DD+ Atmos" else "DD+"
+                            DolbyFormat.AC3 -> "DD (AC-3)"
+                            DolbyFormat.AC4 -> if (isAtmos) "AC-4 Atmos" else "AC-4"
+                            DolbyFormat.TRUEHD -> if (isAtmos) "TrueHD Atmos" else "TrueHD"
+                            null -> fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: "Audio"
+                        }
+                        val chText = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
                         val label = fmt.label?.takeIf { it.isNotBlank() }
-                            ?: buildString {
-                                if (lang.isNotEmpty()) append("$lang • ")
-                                append(fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: "Audio")
-                                if (fmt.channelCount > 0) append(" ${fmt.channelCount}ch")
-                            }
-                        audioList.add(TrackInfo(encodedId, label, selected))
+                            ?: listOfNotNull(lang, codecShort, chText.takeIf { it.isNotEmpty() }).joinToString(" • ")
+
+                        audioList.add(
+                            TrackInfo(
+                                id = encodedId,
+                                name = label,
+                                isSelected = selected,
+                                mimeType = fmt.sampleMimeType,
+                                language = lang,
+                                channelCount = fmt.channelCount.coerceAtLeast(0),
+                                sampleRateHz = fmt.sampleRate.coerceAtLeast(0),
+                                bitrate = fmt.bitrate.coerceAtLeast(0),
+                                isAtmosCandidate = isAtmos,
+                                isCompatible = compatible,
+                                compatibilityNote = compatNote,
+                                qualityScore = score
+                            )
+                        )
                         if (selected) {
-                            val ch = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
-                            val rate = if (fmt.sampleRate > 0) "${fmt.sampleRate / 1000} kHz" else ""
-                            infoLines.add("Audio: ${fmt.sampleMimeType?.substringAfter("/")?.uppercase() ?: "Audio"} $ch $rate $lang".replace(Regex("\\s+"), " ").trim())
+                            selectedAudioFmt = fmt
+                            selectedAudioScore = score
+                            selectedAudioCompatible = compatible
+                        }
+                        if (compatible && (bestAutoCandidate == null || score > bestAutoCandidate!!.first)) {
+                            bestAutoCandidate = Triple(score, gIdx, tIdx)
                         }
                     }
                     C.TRACK_TYPE_TEXT -> {
@@ -900,12 +1233,109 @@ object PlayerEngine {
             }
         }
 
+        // Intelligent automatic audio track selection (only if user didn't manually pick a track for this item)
+        val curItemId = curItem?.id
+        if (audioSettings.autoTrackSelection &&
+            manualAudioTrackOverrideItemId != curItemId &&
+            bestAutoCandidate != null &&
+            audioList.size > 1 &&
+            (!selectedAudioCompatible || bestAutoCandidate!!.first > selectedAudioScore + 100)
+        ) {
+            val target = bestAutoCandidate!!
+            val group = tracks.groups.getOrNull(target.second)
+            val selector = exoTrackSelector
+            if (group != null && selector != null && !group.isTrackSelected(target.third)) {
+                Log.i(AUDIO_LOG_TAG, "Auto-selecting best compatible audio track g=${target.second} t=${target.third} score=${target.first}")
+                selector.parameters = selector.buildUponParameters()
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .addOverride(TrackSelectionOverride(group.mediaTrackGroup, target.third))
+                    .build()
+                return
+            }
+        }
+
+        val activeFmt = selectedAudioFmt ?: lastExoAudioFormat
+        val trackCfg = lastExoAudioTrackConfig
+        val actualEnc = trackCfg?.encoding ?: 0
+        val passthroughActive = DolbyAudioCapabilities.isDolbyPassthroughEncoding(actualEnc)
+        val dolbyStreamFmt = DolbyAudioCapabilities.matchDolbyFormat(activeFmt?.sampleMimeType, activeFmt?.codecs)
+        val streamAtmos = DolbyAudioCapabilities.isAtmosStream(activeFmt?.sampleMimeType, activeFmt?.codecs, activeFmt?.label)
+
+        // Strictly verify Dolby & Atmos indicators from REAL stream format + initialized AudioTrack / Fire TV caps
+        val ddVerified = dolbyStreamFmt == DolbyFormat.AC3 ||
+            actualEnc == AudioFormat.ENCODING_AC3
+        val ddpVerified = dolbyStreamFmt == DolbyFormat.EAC3 ||
+            dolbyStreamFmt == DolbyFormat.EAC3_JOC ||
+            actualEnc == AudioFormat.ENCODING_E_AC3 ||
+            actualEnc == AudioFormat.ENCODING_E_AC3_JOC
+        val trueHdVerified = dolbyStreamFmt == DolbyFormat.TRUEHD ||
+            actualEnc == AudioFormat.ENCODING_DOLBY_TRUEHD
+        val ac4Verified = dolbyStreamFmt == DolbyFormat.AC4 ||
+            actualEnc == AudioFormat.ENCODING_AC4
+        val atmosVerified = streamAtmos && (
+            actualEnc == AudioFormat.ENCODING_E_AC3_JOC ||
+                (actualEnc == AudioFormat.ENCODING_DOLBY_TRUEHD && caps.isArcOrEarc) ||
+                actualEnc == AudioFormat.ENCODING_DOLBY_MAT ||
+                (caps.fireTvAtmosEnabled == true && passthroughActive)
+            )
+
+        val fallbackReason = dolbyFallbackReason ?: when {
+            audioSettings.outputMode == AudioOutputMode.PASSTHROUGH && !passthroughActive && dolbyStreamFmt != null ->
+                caps.passthroughUnavailableReason(activeFmt?.sampleMimeType, activeFmt?.codecs)
+            audioSettings.compatibilityMode ->
+                "Audio Compatibility Mode enabled (forcing PCM output)"
+            forceTempPcmFallback ->
+                "Temporary PCM fallback active after passthrough/decoder error"
+            else -> null
+        }
+
+        val effectiveOutputLabel = when {
+            passthroughActive -> "HDMI Passthrough (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
+            actualEnc == AudioFormat.ENCODING_PCM_16BIT || actualEnc == AudioFormat.ENCODING_PCM_FLOAT -> {
+                if (dolbyStreamFmt != null) "Decoded → PCM (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
+                else "PCM Output (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
+            }
+            usePcmOnly -> "PCM Compatibility"
+            else -> "Waiting for AudioTrack…"
+        }
+
+        val audioInfo = AudioOutputInfo(
+            codecLabel = formatAudioCodecLabel(activeFmt?.sampleMimeType, activeFmt?.codecs),
+            mimeType = activeFmt?.sampleMimeType,
+            language = activeFmt?.language?.uppercase()?.takeIf { it.isNotBlank() },
+            channelCount = activeFmt?.channelCount?.takeIf { it > 0 } ?: 0,
+            sampleRateHz = trackCfg?.sampleRate?.takeIf { it > 0 } ?: activeFmt?.sampleRate?.takeIf { it > 0 } ?: 0,
+            bitrate = activeFmt?.bitrate?.takeIf { it > 0 } ?: 0,
+            outputMode = audioSettings.outputMode,
+            effectiveOutputLabel = effectiveOutputLabel,
+            audioTrackEncoding = actualEnc,
+            audioTrackEncodingLabel = DolbyAudioCapabilities.encodingToLabel(actualEnc),
+            isPassthroughActive = passthroughActive,
+            isDolbyDigitalVerified = ddVerified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
+            isDolbyDigitalPlusVerified = ddpVerified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
+            isDolbyTrueHdVerified = trueHdVerified && passthroughActive,
+            isDolbyAc4Verified = ac4Verified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
+            isDolbyAtmosVerified = atmosVerified,
+            isStreamAtmosCandidate = streamAtmos,
+            endpointSummary = caps.endpointSummary(),
+            fallbackReason = fallbackReason
+        )
+
+        if (activeFmt != null) {
+            infoLines.add("Audio: ${audioInfo.codecLabel} • ${audioInfo.channelLabel}${if (audioInfo.sampleRateHz > 0) " • ${audioInfo.sampleRateHz / 1000} kHz" else ""}${audioInfo.language?.let { " • $it" }.orEmpty()}")
+            infoLines.add("Audio Output: ${audioInfo.effectiveOutputLabel} [${audioSettings.outputMode.label}]")
+            infoLines.add("Passthrough: ${if (audioInfo.isPassthroughActive) "ACTIVE" else "Inactive"}")
+            if (fallbackReason != null) infoLines.add("Audio Note: $fallbackReason")
+        }
+        infoLines.addAll(caps.diagnosticLines())
+
         _state.update {
             it.copy(
                 videoCodecBadge = badge ?: it.videoCodecBadge,
-                audioTracks = audioList,
+                audioTracks = audioList.sortedByDescending { t -> t.qualityScore },
                 subtitleTracks = subList,
-                mediaInfoLines = infoLines.distinct()
+                mediaInfoLines = infoLines.distinct(),
+                audioOutputInfo = audioInfo
             )
         }
     }
@@ -1276,6 +1706,12 @@ object PlayerEngine {
             lastFallbackItemId = item.id
             synchronized(triedFallbackModes) { triedFallbackModes.clear() }
             exoExternalSubs.clear()
+            exoRetriedAudioPcmFallback = false
+            forceTempPcmFallback = false
+            manualAudioTrackOverrideItemId = null
+            dolbyFallbackReason = null
+            lastExoAudioFormat = null
+            lastExoAudioTrackConfig = null
         }
 
         // Strictly honor the user's selected decoder engine — never switch automatically during playback or buffering!
@@ -1738,6 +2174,7 @@ object PlayerEngine {
     }
 
     fun setAudioTrack(id: Int) {
+        manualAudioTrackOverrideItemId = _state.value.currentItem?.id
         if (_state.value.usesExoPlayer) {
             mainHandler.post {
                 val exo = exoPlayer ?: return@post
@@ -1745,6 +2182,7 @@ object PlayerEngine {
                 val gIdx = id ushr 16
                 val tIdx = id and 0xFFFF
                 val group = exo.currentTracks.groups.getOrNull(gIdx) ?: return@post
+                Log.i(AUDIO_LOG_TAG, "User selected audio track id=$id (g=$gIdx t=$tIdx)")
                 selector.parameters = selector.buildUponParameters()
                     .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                     .addOverride(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
@@ -1756,6 +2194,75 @@ object PlayerEngine {
         vlcExecutor.execute {
             runCatching { _mediaPlayer?.setAudioTrack(id) }
             refreshVlcTracksInternal()
+        }
+    }
+
+    fun setAudioOutputMode(context: Context, mode: AudioOutputMode) {
+        val ctx = context.applicationContext
+        val updated = _state.value.audioSettings.copy(outputMode = mode)
+        _state.update { it.copy(audioSettings = updated) }
+        ioExecutor.execute {
+            (audioSettingsStore ?: AudioSettingsStore(ctx).also { audioSettingsStore = it }).save(updated)
+        }
+        forceTempPcmFallback = false
+        exoRetriedAudioPcmFallback = false
+        dolbyFallbackReason = null
+        mainHandler.post {
+            if (_state.value.usesExoPlayer && exoPlayer != null) {
+                rebuildExoForAudioChange(ctx, "Audio output: ${mode.label}")
+            } else {
+                refreshAudioCapabilities(ctx)
+            }
+        }
+    }
+
+    fun setAutoAudioTrackSelection(context: Context, enabled: Boolean) {
+        val ctx = context.applicationContext
+        val updated = _state.value.audioSettings.copy(autoTrackSelection = enabled)
+        _state.update { it.copy(audioSettings = updated) }
+        if (enabled) manualAudioTrackOverrideItemId = null
+        ioExecutor.execute {
+            (audioSettingsStore ?: AudioSettingsStore(ctx).also { audioSettingsStore = it }).save(updated)
+        }
+        if (enabled) refreshTracks()
+    }
+
+    fun setAudioCompatibilityMode(context: Context, enabled: Boolean) {
+        val ctx = context.applicationContext
+        val updated = _state.value.audioSettings.copy(compatibilityMode = enabled)
+        _state.update { it.copy(audioSettings = updated) }
+        ioExecutor.execute {
+            (audioSettingsStore ?: AudioSettingsStore(ctx).also { audioSettingsStore = it }).save(updated)
+        }
+        forceTempPcmFallback = false
+        exoRetriedAudioPcmFallback = false
+        dolbyFallbackReason = null
+        mainHandler.post {
+            if (_state.value.usesExoPlayer && exoPlayer != null) {
+                rebuildExoForAudioChange(ctx, if (enabled) "Audio Compatibility Mode ON (PCM)" else "Audio Compatibility Mode OFF")
+            }
+        }
+    }
+
+    fun setPreferredAudioLanguage(context: Context, langCode: String) {
+        val ctx = context.applicationContext
+        val updated = _state.value.audioSettings.copy(preferredLanguage = langCode.trim().uppercase())
+        _state.update { it.copy(audioSettings = updated) }
+        manualAudioTrackOverrideItemId = null
+        ioExecutor.execute {
+            (audioSettingsStore ?: AudioSettingsStore(ctx).also { audioSettingsStore = it }).save(updated)
+        }
+        refreshTracks()
+    }
+
+    fun refreshAudioCapabilities(context: Context? = appContext) {
+        val ctx = context?.applicationContext ?: return
+        val caps = DolbyAudioCapabilities.refresh(ctx)
+        _state.update { s ->
+            s.copy(audioOutputInfo = s.audioOutputInfo.copy(endpointSummary = caps.endpointSummary()))
+        }
+        if (_state.value.usesExoPlayer) {
+            mainHandler.post { exoPlayer?.let { refreshExoTracks(it) } }
         }
     }
 

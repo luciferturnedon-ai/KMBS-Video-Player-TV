@@ -181,8 +181,85 @@ data class HistoryEntry(
 data class TrackInfo(
     val id: Int,
     val name: String,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val mimeType: String? = null,
+    val language: String? = null,
+    val channelCount: Int = 0,
+    val sampleRateHz: Int = 0,
+    val bitrate: Int = 0,
+    val isAtmosCandidate: Boolean = false,
+    val isCompatible: Boolean = true,
+    val compatibilityNote: String? = null,
+    val qualityScore: Int = 0
 )
+
+enum class AudioOutputMode(val label: String, val summary: String) {
+    AUTO("Auto", "Highest-quality compatible output (passthrough when supported, else PCM)"),
+    PASSTHROUGH("Passthrough", "Send supported Dolby bitstreams over HDMI to AVR/soundbar"),
+    PCM("PCM", "Decode to compatible PCM for TV speakers & Bluetooth")
+}
+
+enum class DolbyFormat(val label: String, val shortBadge: String, val mimeType: String) {
+    AC3("Dolby Digital", "DD", "audio/ac3"),
+    EAC3("Dolby Digital Plus", "DD+", "audio/eac3"),
+    EAC3_JOC("Dolby Digital Plus (Atmos)", "DD+ Atmos", "audio/eac3-joc"),
+    AC4("Dolby AC-4", "AC-4", "audio/ac4"),
+    TRUEHD("Dolby TrueHD", "TrueHD", "audio/true-hd")
+}
+
+data class AudioSettingsState(
+    val outputMode: AudioOutputMode = AudioOutputMode.AUTO,
+    val autoTrackSelection: Boolean = true,
+    val compatibilityMode: Boolean = false,
+    val preferredLanguage: String = ""
+)
+
+data class AudioOutputInfo(
+    val codecLabel: String = "—",
+    val mimeType: String? = null,
+    val language: String? = null,
+    val channelCount: Int = 0,
+    val sampleRateHz: Int = 0,
+    val bitrate: Int = 0,
+    val outputMode: AudioOutputMode = AudioOutputMode.AUTO,
+    val effectiveOutputLabel: String = "Pending",
+    val audioTrackEncoding: Int = 0,
+    val audioTrackEncodingLabel: String = "—",
+    val isPassthroughActive: Boolean = false,
+    val isDolbyDigitalVerified: Boolean = false,
+    val isDolbyDigitalPlusVerified: Boolean = false,
+    val isDolbyTrueHdVerified: Boolean = false,
+    val isDolbyAc4Verified: Boolean = false,
+    val isDolbyAtmosVerified: Boolean = false,
+    val isStreamAtmosCandidate: Boolean = false,
+    val endpointSummary: String = "Detecting…",
+    val fallbackReason: String? = null
+) {
+    val channelLabel: String
+        get() = when (channelCount) {
+            1 -> "Mono (1.0)"
+            2 -> "Stereo (2.0)"
+            3 -> "2.1"
+            6 -> "5.1"
+            7 -> "6.1"
+            8 -> "7.1"
+            in 4..5 -> "${channelCount}.0"
+            else -> if (channelCount > 0) "${channelCount}ch" else "—"
+        }
+
+    /** Short HUD pill label shown ONLY when genuinely verified by stream + AudioTrack. */
+    val verifiedBadge: String?
+        get() = when {
+            isDolbyAtmosVerified && isDolbyTrueHdVerified -> "TrueHD Atmos"
+            isDolbyAtmosVerified && isDolbyAc4Verified -> "AC-4 Atmos"
+            isDolbyAtmosVerified -> "DD+ Atmos"
+            isDolbyTrueHdVerified -> "TrueHD"
+            isDolbyAc4Verified -> "AC-4"
+            isDolbyDigitalPlusVerified -> "DD+"
+            isDolbyDigitalVerified -> "DD"
+            else -> null
+        }
+}
 
 enum class DecoderMode(val label: String) {
     EXO("EXO 4K"),      // Native Android TV Media3 ExoPlayer zero-copy SurfaceView (best 4K & 1080p)

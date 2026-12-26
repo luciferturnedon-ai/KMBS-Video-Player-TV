@@ -335,3 +335,31 @@ class EqualizerStore(context: Context) {
             .apply()
     }
 }
+
+class AudioSettingsStore(context: Context) {
+    private val prefs = context.getSharedPreferences("omniplay_audio_settings", Context.MODE_PRIVATE)
+
+    fun load(): com.omniplay.player.model.AudioSettingsState {
+        val mode = runCatching {
+            com.omniplay.player.model.AudioOutputMode.valueOf(
+                prefs.getString("output_mode", com.omniplay.player.model.AudioOutputMode.AUTO.name)
+                    ?: com.omniplay.player.model.AudioOutputMode.AUTO.name
+            )
+        }.getOrDefault(com.omniplay.player.model.AudioOutputMode.AUTO)
+        return com.omniplay.player.model.AudioSettingsState(
+            outputMode = mode,
+            autoTrackSelection = prefs.getBoolean("auto_track_selection", true),
+            compatibilityMode = prefs.getBoolean("compatibility_mode", false),
+            preferredLanguage = prefs.getString("preferred_language", "") ?: ""
+        )
+    }
+
+    fun save(state: com.omniplay.player.model.AudioSettingsState) {
+        prefs.edit()
+            .putString("output_mode", state.outputMode.name)
+            .putBoolean("auto_track_selection", state.autoTrackSelection)
+            .putBoolean("compatibility_mode", state.compatibilityMode)
+            .putString("preferred_language", state.preferredLanguage.trim().uppercase())
+            .apply()
+    }
+}
