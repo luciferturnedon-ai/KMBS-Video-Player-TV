@@ -589,15 +589,20 @@ object PlayerEngine {
             ) {
                 if (!_state.value.usesExoPlayer) return
                 lastExoAudioTrackConfig = audioTrackConfig
-                val isPassthrough = DolbyAudioCapabilities.isDolbyPassthroughEncoding(audioTrackConfig.encoding)
+                val isCompressed = DolbyAudioCapabilities.isCompressedPassthroughEncoding(audioTrackConfig.encoding)
+                val isDolbyPt = DolbyAudioCapabilities.isDolbyPassthroughEncoding(
+                    audioTrackConfig.encoding,
+                    lastExoAudioFormat?.sampleMimeType,
+                    lastExoAudioFormat?.codecs
+                )
                 Log.i(
                     AUDIO_LOG_TAG,
                     "AudioTrack initialized: enc=${DolbyAudioCapabilities.encodingToShortName(audioTrackConfig.encoding)} " +
                         "(${audioTrackConfig.encoding}) rate=${audioTrackConfig.sampleRate} chCfg=${audioTrackConfig.channelConfig} " +
-                        "passthrough=$isPassthrough offload=${audioTrackConfig.offload}"
+                        "compressed=$isCompressed dolbyPassthrough=$isDolbyPt offload=${audioTrackConfig.offload}"
                 )
-                if (isPassthrough) {
-                    // Never attach software DSP/EQ/boost over a compressed Dolby bitstream
+                if (isCompressed) {
+                    // Never attach software DSP/EQ/boost over any compressed bitstream
                     releaseExoAudioFx()
                 } else {
                     applyExoAudioFx(exo.audioSessionId, _state.value.equalizer)
@@ -772,6 +777,27 @@ object PlayerEngine {
                 val causeDetail = describeExoError(error)
                 val gen = loadGeneration.get()
 
+                // Auto-recover fatal passthrough / AudioTrack errors to PCM compatibility on the SAME EXO 4K engine
+                val isFatalAudioSinkError = error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED
+                if (isFatalAudioSinkError && !exoSinkUsesPcmOnly && !exoRetriedAudioPcmFallback && curItem != null) {
+                    val ctx = appContext
+                    if (ctx != null) {
+                        exoRetriedAudioPcmFallback = true
+                        forceTempPcmFallback = true
+                        dolbyFallbackReason = "Audio passthrough failed (${error.errorCodeName}) — switched to PCM fallback"
+                        Log.w(AUDIO_LOG_TAG, "Fatal audio sink error ${error.errorCodeName}: triggering PCM fallback")
+                        mainHandler.post {
+                            if (loadGeneration.get() == gen && _state.value.usesExoPlayer) {
+                                rebuildExoForAudioChange(ctx, "Audio passthrough unavailable — switched to PCM compatibility")
+                            }
+                        }
+                        return
+                    }
+                }
+
                 if (httpCode == 403 || httpCode == 429) {
                     DriveThumbnailLoader.pauseAfterQuotaError(60_000L)
                 }
@@ -911,9 +937,9 @@ object PlayerEngine {
 
     private fun applyExoAudioFx(audioSessionId: Int, eqState: EqualizerState) {
         if (audioSessionId <= 0 || audioSessionId == C.AUDIO_SESSION_ID_UNSET) return
-        // Keep genuine Dolby bitstreams bit-exact: never attach PCM DSP effects while passthrough is active
+        // Keep compressed bitstreams bit-exact: never attach PCM DSP effects while passthrough is active
         val activeEnc = lastExoAudioTrackConfig?.encoding ?: 0
-        if (DolbyAudioCapabilities.isDolbyPassthroughEncoding(activeEnc)) {
+        if (DolbyAudioCapabilities.isCompressedPassthroughEncoding(activeEnc)) {
             releaseExoAudioFx()
             return
         }
@@ -1257,26 +1283,39 @@ object PlayerEngine {
         val activeFmt = selectedAudioFmt ?: lastExoAudioFormat
         val trackCfg = lastExoAudioTrackConfig
         val actualEnc = trackCfg?.encoding ?: 0
-        val passthroughActive = DolbyAudioCapabilities.isDolbyPassthroughEncoding(actualEnc)
+        val audioTrackReady = actualEnc != 0
+        val passthroughActive = DolbyAudioCapabilities.isDolbyPassthroughEncoding(
+            actualEnc,
+            activeFmt?.sampleMimeType,
+            activeFmt?.codecs
+        )
+        val compressedActive = DolbyAudioCapabilities.isCompressedPassthroughEncoding(actualEnc)
         val dolbyStreamFmt = DolbyAudioCapabilities.matchDolbyFormat(activeFmt?.sampleMimeType, activeFmt?.codecs)
         val streamAtmos = DolbyAudioCapabilities.isAtmosStream(activeFmt?.sampleMimeType, activeFmt?.codecs, activeFmt?.label)
 
-        // Strictly verify Dolby & Atmos indicators from REAL stream format + initialized AudioTrack / Fire TV caps
-        val ddVerified = dolbyStreamFmt == DolbyFormat.AC3 ||
-            actualEnc == AudioFormat.ENCODING_AC3
-        val ddpVerified = dolbyStreamFmt == DolbyFormat.EAC3 ||
-            dolbyStreamFmt == DolbyFormat.EAC3_JOC ||
+        // Strictly verify Dolby & Atmos indicators ONLY after AudioTrack initializes (actualEnc != 0).
+        // Atmos requires genuine Atmos-capable AudioTrack encoding — never fires for plain AC-3/E-AC-3!
+        val ddVerified = audioTrackReady && (
+            actualEnc == AudioFormat.ENCODING_AC3 ||
+                (dolbyStreamFmt == DolbyFormat.AC3 && caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs))
+            )
+        val ddpVerified = audioTrackReady && (
             actualEnc == AudioFormat.ENCODING_E_AC3 ||
-            actualEnc == AudioFormat.ENCODING_E_AC3_JOC
-        val trueHdVerified = dolbyStreamFmt == DolbyFormat.TRUEHD ||
-            actualEnc == AudioFormat.ENCODING_DOLBY_TRUEHD
-        val ac4Verified = dolbyStreamFmt == DolbyFormat.AC4 ||
-            actualEnc == AudioFormat.ENCODING_AC4
-        val atmosVerified = streamAtmos && (
+                actualEnc == AudioFormat.ENCODING_E_AC3_JOC ||
+                ((dolbyStreamFmt == DolbyFormat.EAC3 || dolbyStreamFmt == DolbyFormat.EAC3_JOC) &&
+                    caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs))
+            )
+        val trueHdVerified = audioTrackReady &&
+            (dolbyStreamFmt == DolbyFormat.TRUEHD || actualEnc == AudioFormat.ENCODING_DOLBY_TRUEHD) &&
+            passthroughActive
+        val ac4Verified = audioTrackReady && (
+            actualEnc == AudioFormat.ENCODING_AC4 ||
+                (dolbyStreamFmt == DolbyFormat.AC4 && caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs))
+            )
+        val atmosVerified = audioTrackReady && streamAtmos && (
             actualEnc == AudioFormat.ENCODING_E_AC3_JOC ||
                 (actualEnc == AudioFormat.ENCODING_DOLBY_TRUEHD && caps.isArcOrEarc) ||
-                actualEnc == AudioFormat.ENCODING_DOLBY_MAT ||
-                (caps.fireTvAtmosEnabled == true && passthroughActive)
+                actualEnc == AudioFormat.ENCODING_DOLBY_MAT
             )
 
         val fallbackReason = dolbyFallbackReason ?: when {
@@ -1291,6 +1330,7 @@ object PlayerEngine {
 
         val effectiveOutputLabel = when {
             passthroughActive -> "HDMI Passthrough (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
+            compressedActive -> "Compressed Bitstream (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
             actualEnc == AudioFormat.ENCODING_PCM_16BIT || actualEnc == AudioFormat.ENCODING_PCM_FLOAT -> {
                 if (dolbyStreamFmt != null) "Decoded → PCM (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
                 else "PCM Output (${DolbyAudioCapabilities.encodingToShortName(actualEnc)})"
@@ -1311,10 +1351,10 @@ object PlayerEngine {
             audioTrackEncoding = actualEnc,
             audioTrackEncodingLabel = DolbyAudioCapabilities.encodingToLabel(actualEnc),
             isPassthroughActive = passthroughActive,
-            isDolbyDigitalVerified = ddVerified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
-            isDolbyDigitalPlusVerified = ddpVerified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
-            isDolbyTrueHdVerified = trueHdVerified && passthroughActive,
-            isDolbyAc4Verified = ac4Verified && (passthroughActive || caps.supportsDecodeFor(activeFmt?.sampleMimeType, activeFmt?.codecs)),
+            isDolbyDigitalVerified = ddVerified,
+            isDolbyDigitalPlusVerified = ddpVerified,
+            isDolbyTrueHdVerified = trueHdVerified,
+            isDolbyAc4Verified = ac4Verified,
             isDolbyAtmosVerified = atmosVerified,
             isStreamAtmosCandidate = streamAtmos,
             endpointSummary = caps.endpointSummary(),

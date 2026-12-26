@@ -746,6 +746,7 @@ fun AudioSettingsSheet(
     audioSettings: AudioSettingsState,
     audioInfo: AudioOutputInfo,
     audioTracks: List<TrackInfo>,
+    usesExoPlayer: Boolean = true,
     onSelectTrack: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -774,6 +775,23 @@ fun AudioSettingsSheet(
                     Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Refresh", color = ElectricCyan, fontSize = 12.sp)
+                }
+            }
+
+            if (!usesExoPlayer) {
+                Surface(
+                    color = Color(0xFFFBBF24).copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color(0xFFFBBF24).copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                ) {
+                    Text(
+                        text = "Auto / Passthrough / PCM modes and live AudioTrack verification apply to EXO 4K only. LibVLC manages audio output internally.",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(10.dp)
+                    )
                 }
             }
 

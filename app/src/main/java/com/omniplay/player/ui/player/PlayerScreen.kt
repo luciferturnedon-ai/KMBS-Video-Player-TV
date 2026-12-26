@@ -1143,6 +1143,7 @@ fun PlayerScreen(
             audioSettings = state.audioSettings,
             audioInfo = state.audioOutputInfo,
             audioTracks = state.audioTracks,
+            usesExoPlayer = state.usesExoPlayer,
             onSelectTrack = { id -> PlayerEngine.setAudioTrack(id) },
             onDismiss = { showAudioSheet = false }
         )

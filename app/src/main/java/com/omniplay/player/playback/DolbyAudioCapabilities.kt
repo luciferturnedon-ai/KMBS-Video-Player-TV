@@ -222,14 +222,30 @@ object DolbyAudioCapabilities {
         else -> "Encoding #$encoding"
     }
 
-    fun isDolbyPassthroughEncoding(encoding: Int): Boolean =
+    /** True for ANY compressed bitstream (Dolby, DTS, IEC61937) where software EQ/boost must be bypassed. */
+    fun isCompressedPassthroughEncoding(encoding: Int): Boolean =
         encoding == AudioFormat.ENCODING_AC3 ||
             encoding == AudioFormat.ENCODING_E_AC3 ||
             encoding == AudioFormat.ENCODING_E_AC3_JOC ||
             encoding == AudioFormat.ENCODING_AC4 ||
             encoding == AudioFormat.ENCODING_DOLBY_TRUEHD ||
             encoding == AudioFormat.ENCODING_DOLBY_MAT ||
+            encoding == AudioFormat.ENCODING_DTS ||
+            encoding == AudioFormat.ENCODING_DTS_HD ||
             encoding == AudioFormat.ENCODING_IEC61937
+
+    /** True only when the AudioTrack encoding is genuinely Dolby (IEC61937 requires a matching Dolby stream MIME). */
+    fun isDolbyPassthroughEncoding(encoding: Int, streamMimeType: String? = null, streamCodecs: String? = null): Boolean =
+        when (encoding) {
+            AudioFormat.ENCODING_AC3,
+            AudioFormat.ENCODING_E_AC3,
+            AudioFormat.ENCODING_E_AC3_JOC,
+            AudioFormat.ENCODING_AC4,
+            AudioFormat.ENCODING_DOLBY_TRUEHD,
+            AudioFormat.ENCODING_DOLBY_MAT -> true
+            AudioFormat.ENCODING_IEC61937 -> matchDolbyFormat(streamMimeType, streamCodecs) != null
+            else -> false
+        }
 
     @Synchronized
     fun startMonitoring(context: Context, onChanged: ((Snapshot) -> Unit)? = null) {

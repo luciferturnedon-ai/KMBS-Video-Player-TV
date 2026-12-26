@@ -35,7 +35,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" != v* ]]; then
-            TAG="v2.5.0"
+            TAG="v2.5.1"
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "KMBS-Video-Player-TV-${TAG}-debug.apk"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -55,16 +55,13 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
           else
             gh release create "$RELEASE_TAG" "$APK_FILE" \
-              --title "KMBS Video Player TV $RELEASE_TAG (Genuine Dolby Audio & Fire TV Passthrough)" \
+              --title "KMBS Video Player TV $RELEASE_TAG (Dolby Audit Fixes)" \
               --notes "Dedicated **Amazon Firestick / Fire OS 8 / Android TV** edition of KMBS Video Player (\`com.kmbs.videoplayer.tv\`).
 
-          ### What's New in v2.5.0-tv
-          - **Genuine Dolby Audio & HDMI Passthrough (No Fake EQ Effects):** Supports **Dolby Digital (AC-3)**, **Dolby Digital Plus (E-AC-3)**, **Dolby Digital Plus w/ Atmos (E-AC-3 JOC)**, **Dolby AC-4**, and **Dolby TrueHD** passthrough wherever supported by the device & connected HDMI/ARC/eARC endpoint via AndroidX Media3 \`DefaultAudioSink\`
-          - **Dedicated Fire TV & Android TV Capability Detector (\`DolbyAudioCapabilities\`):** Combines Media3 \`AudioCapabilitiesReceiver\`, \`AudioDeviceInfo.getEncodings()\`, Amazon Fire TV \`audio_platform_capabilities\` & \`external_surround_sound_enabled\` observers, and \`MediaCodecList\` decoder checks — refreshes live when HDMI/Bluetooth changes
-          - **Three Audio Output Modes:** **Auto** (default), **Passthrough**, and **PCM** (plus **Audio Compatibility Mode** toggle) — software EQ/boost is automatically bypassed during bit-exact passthrough
-          - **Intelligent Audio Track Selection:** Scores tracks by endpoint compatibility, preferred language, format quality, and channel count; never auto-selects an incompatible track
-          - **Verified Audio Info & Settings UI:** Live TV-remote-friendly **Audio & Dolby Output** sheet displaying codec, language, channels, output path, passthrough status, endpoint caps, and verified indicators (lit **only** when confirmed by both stream metadata and initialized \`AudioTrack\`)
-          - **Graceful Fallback:** Automatic one-shot fallback to compatible track or PCM on \`AudioSink\`/\`AudioCodec\` errors to prevent silent playback — preserves Google Drive streaming, OAuth, WebDAV/SMB/FTP/SFTP, crop/sync, and manual decoder lock
-
-          *Note: Does not include proprietary Dolby drivers or claim Dolby certification.*"
+          ### What's Fixed in v2.5.1-tv
+          - **Fixed Atmos false-positive badge on Fire TV:** Removed the loose \`fireTvAtmosEnabled && passthroughActive\` rule — **Dolby Atmos** now lights up **only** when the initialized \`AudioTrack\` uses a genuine Atmos-capable encoding (\`E-AC-3 JOC\`, \`TrueHD\` on ARC/eARC with Atmos metadata, or \`Dolby MAT\`).
+          - **Gated Dolby badges on initialized \`AudioTrack\` (\`actualEnc != 0\`):** Prevents DD/DD+/AC-4/TrueHD badges from lighting up before audio output actually starts.
+          - **Narrowed \`ENCODING_IEC61937\` classification:** Keeps software DSP/EQ bypassed on all compressed bitstreams (Dolby/DTS/IEC61937) while reporting Dolby passthrough only for Dolby formats.
+          - **Added fatal \`AudioTrack\` error recovery in \`onPlayerError\`:** Automatically falls back to **PCM compatibility** on \`EXO 4K\` on \`AUDIO_TRACK_INIT_FAILED\`, \`WRITE_FAILED\`, or offload errors (never switches decoder engines automatically).
+          - **Added \`EXO 4K\` scope notice in \`AudioSettingsSheet\`** when a \`LibVLC\` mode is active."
           fi
